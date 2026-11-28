@@ -96,6 +96,29 @@ class NixStore:
                     )
         return producers
 
+    def trace_closure(self, installable: str) -> list[dict[str, str]]:
+        """drv -> out pairs from the build-trace closure of an
+        installable. Resolution needs an evaluated installable — a
+        bare store path answers opaquePath."""
+        raw = json.loads(
+            self._run_nix("store", "build-trace", "info", "--json", installable)
+        )
+        return [
+            {
+                "drv": "/nix/store/" + e["key"]["drvPath"],
+                "out": "/nix/store/" + e["value"]["outPath"],
+            }
+            for e in raw
+            if "key" in e
+        ]
+
+    def build_installable(self, installable: str) -> str:
+        """Build an installable, return its output path."""
+        out = self._run_nix(
+            "build", installable, "--no-link", "--print-out-paths"
+        )
+        return out.strip().splitlines()[-1]
+
     def deriver(self, path: str) -> str | None:
         out = self._run("--query", "--deriver", path)
         if out == "unknown-deriver":
@@ -536,6 +559,89 @@ def verify_to_json(
     }
 
 
+@dataclass
+class TraceReceipt:
+    drvs: int
+    outputs: int
+    built: int
+    substituted: int
+
+
+@dataclass
+class TraceDiff:
+    carried: int
+    added: dict[str, str]  # out -> drv, read from B
+    removed: dict[str, str]  # out -> drv, read from A
+
+
+def trace_receipt(nix: NixStore, entries: list[dict[str, str]]) -> TraceReceipt:
+    """Receipt for a trace closure: every entry is a build's record of
+    drv -> output, discovered mid-build by construction."""
+    drvs = {e["drv"] for e in entries}
+    outs = {e["out"] for e in entries}
+    built = sum(1 for d in drvs if nix.build_log(d))
+    return TraceReceipt(
+        drvs=len(drvs),
+        outputs=len(outs),
+        built=built,
+        substituted=len(drvs) - built,
+    )
+
+
+def diff_traces(a: list[dict[str, str]], b: list[dict[str, str]]) -> TraceDiff:
+    """Compare two trace closures by output identity: carried = the
+    identical artifact, a cache hit for B."""
+    a_outs = {e["out"]: e["drv"] for e in a}
+    b_outs = {e["out"]: e["drv"] for e in b}
+    return TraceDiff(
+        carried=len(a_outs.keys() & b_outs.keys()),
+        added={o: b_outs[o] for o in b_outs.keys() - a_outs.keys()},
+        removed={o: a_outs[o] for o in a_outs.keys() - b_outs.keys()},
+    )
+
+
+def render_trace_receipt(r: TraceReceipt) -> str:
+    return (
+        f"{plural(r.drvs, 'drv')} → {plural(r.outputs, 'output')} — "
+        + f"{r.built} built locally, "
+        + f"{r.substituted} substituted"
+    )
+
+
+def trace_to_json(
+    installable: str, result: str, entries: list[dict[str, str]], r: TraceReceipt
+) -> dict[str, object]:
+    return {
+        "installable": installable,
+        "result": result,
+        "entries": entries,
+        "receipt": vars(r),
+    }
+
+
+def render_trace_diff(a: TraceReceipt, b: TraceReceipt, d: TraceDiff) -> str:
+    lines: list[str] = [
+        "A: " + render_trace_receipt(a),
+        "B: " + render_trace_receipt(b),
+        "",
+        f"{plural(len(d.added), 'added output')}, "
+        + f"{plural(len(d.removed), 'removed output')}, "
+        + f"{d.carried} carried over",
+    ]
+    for title, entries in (("added", d.added), ("removed", d.removed)):
+        if not entries:
+            continue
+        lines.append("")
+        lines.append(title + ":")
+        paths = sorted(entries)
+        for out in paths[:LIST_CAP]:
+            lines.append(f"  {short(out)}  [{short(entries[out])}]")
+        rest = len(paths) - LIST_CAP
+        if rest > 0:
+            lines.append("  … and " + plural(rest, "more"))
+    return "\n".join(lines)
+
+
 app = typer.Typer(add_completion=False)
 
 
@@ -644,6 +750,50 @@ def verify(
         typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
     if not as_json and issues:
+        raise typer.Exit(1)
+
+
+@app.command()
+def trace(
+    installable: str = typer.Argument(help="installable of a dynamic build"),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
+):
+    """Receipt for a dynamic build's realized graph, read from the
+    build-trace table. For builder-rpc builds the store records no
+    inputDrvs and no deriver — the trace closure is the graph. Save
+    the --json output to diff two builds later."""
+    nix = NixStore()
+    try:
+        result = nix.build_installable(installable)
+        entries = nix.trace_closure(installable)
+        r = trace_receipt(nix, entries)
+        if as_json:
+            typer.echo(json.dumps(trace_to_json(installable, result, entries, r), indent=2))
+        else:
+            typer.echo(render_trace_receipt(r))
+    except DyndrvError as err:
+        typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+
+@app.command()
+def tracediff(
+    a: str = typer.Argument(help="--json output of an earlier `dyndrv trace`"),
+    b: str = typer.Argument(help="--json output of a later `dyndrv trace`"),
+):
+    """What re-ran between two dynamic builds, from saved trace
+    closures: carried = the identical artifact, a cache hit for B."""
+    nix = NixStore()
+    try:
+        with open(a) as fa, open(b) as fb:
+            ja = cast(dict, json.load(fa))
+            jb = cast(dict, json.load(fb))
+        ra = trace_receipt(nix, ja["entries"])
+        rb = trace_receipt(nix, jb["entries"])
+        d = diff_traces(ja["entries"], jb["entries"])
+        typer.echo(render_trace_diff(ra, rb, d))
+    except (OSError, json.JSONDecodeError, KeyError) as err:
+        typer.secho(f"error: not a trace file: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
 
 
