@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
 """dyndrv — post-hoc introspection for dynamic-derivation build graphs.
 
-Node marks:
-  eval       — the top derivation: no deriver recorded, so presumed
-               written by evaluation
-  drv-out    — a derivation file written by a build as its output
-  out        — a build output
-  no-deriver — the walk stopped at the result itself: no deriver recorded
+Marks: eval (eval-made top), drv-out (.drv written by a build), out
+(build output), no-deriver (walk stopped at the result itself).
 """
 
 from __future__ import annotations
@@ -44,9 +40,8 @@ class Node:
 
 
 class NixStore:
-    """Shell out to the system Nix: nix-store for deriver/referrers,
-    nix for derivation show. The four public methods are the seam the
-    FakeNix test double implements."""
+    """The seam FakeNix implements: nix-store for deriver/referrers,
+    nix for derivation show and build-trace."""
 
     def _run(self, *args: str) -> str:
         cmd: list[str] = ["nix-store"]
@@ -82,6 +77,25 @@ class NixStore:
                 }
         return info
 
+    def build_traces(self, drvs: list[str]) -> dict[str, str]:
+        """outPath -> producing drv, via `nix store build-trace info`
+        (takes drv installables, not raw paths)."""
+        producers: dict[str, str] = {}
+        for chunk in batched(drvs, 100):
+            raw = json.loads(
+                self._run_nix(
+                    "store", "build-trace", "info", "--json",
+                    *[f"{d}^*" for d in chunk],
+                )
+            )
+            for item in raw:
+                key = cast(dict, item.get("key"))
+                if key:
+                    producers["/nix/store/" + item["value"]["outPath"]] = (
+                        "/nix/store/" + key["drvPath"]
+                    )
+        return producers
+
     def deriver(self, path: str) -> str | None:
         out = self._run("--query", "--deriver", path)
         if out == "unknown-deriver":
@@ -95,14 +109,9 @@ class NixStore:
         return [line for line in out.splitlines() if line]
 
     def build_log(self, drv: str) -> bool:
-        """
-        True when a build log for drv exists in the store's log dir.
-
-        Nix records nothing else about provenance: a log is only written
-        by a local build, so its presence is the evidence that a path was
-        built here rather than substituted. Flight-recorder semantics —
-        a path substituted once and later rebuilt counts as built.
-        """
+        """A build log is only written by a local build — the sole
+        provenance signal Nix records. Flight-recorder semantics:
+        substituted-then-rebuilt counts as built."""
         root = "/nix/var/log/nix/drvs"
         name = drv.rsplit("/", 1)[-1]
         for suffix in (".bz2", ".xz", ".gz", ""):
@@ -111,14 +120,13 @@ class NixStore:
         return False
 
 
-def spine(nix: NixStore, result: str) -> list[Node]:
-    """
-    Walk deriver pointers from a result back to the top derivation.
-
-    Returns nodes top-down: [eval-made top, ..., result]. A terminating
-    .drv is only presumed eval-made; if other derivations reference it,
-    the walk raises rather than mislabel it.
-    """
+def spine(
+    nix: NixStore, result: str, trace_producers: dict[str, str] | None = None
+) -> list[Node]:
+    """Walk deriver pointers (then trace-named producers) from a result
+    back to the eval-made top, top-down. Raises if a presumed eval-made
+    top is referenced by other drvs."""
+    trace_producers = trace_producers or {}
     bottom_up: list[Node] = []
     cur: str | None = result
     seen: set[str] = set()
@@ -127,6 +135,8 @@ def spine(nix: NixStore, result: str) -> list[Node]:
             raise DyndrvError(f"deriver cycle detected at {cur}")
         seen.add(cur)
         parent = nix.deriver(cur)
+        if parent is None:
+            parent = trace_producers.get(cur)
         bottom_up.append(Node(path=cur, deriver=parent))
         cur = parent
     top = bottom_up[-1]
@@ -142,10 +152,7 @@ def spine(nix: NixStore, result: str) -> list[Node]:
 
 
 def is_drv_out(node: Node) -> bool:
-    """
-    True when this node is a derivation file written by a build as its
-    output, not by evaluation. These are the dynamic-derivation seams.
-    """
+    """A .drv written by a build as its output: the dyn-drv seam."""
     return node.path.endswith(".drv") and node.deriver is not None
 
 
@@ -156,9 +163,7 @@ def batched(items: list[str], size: int):
 
 
 def input_closure(nix: NixStore, roots: list[str]) -> dict[str, dict[str, list[str]]]:
-    """
-    Transitive input closure of roots: drv -> {inputs, outputs}.
-    """
+    """Transitive input closure of roots: drv -> {inputs, outputs}."""
     closure: dict[str, dict[str, list[str]]] = {}
     queue: list[str] = list(roots)
     while True:
@@ -179,46 +184,53 @@ class Graph:
 
 
 def build_graph(nix: NixStore, result: str) -> Graph:
-    """
-    The realized graph around a result.
+    """The realized graph: the paper (what evaluation knew) plus every
+    drv discovered mid-build, classified drv-out or instantiate. Trace
+    facts can extend the spine through producers the deriver field
+    drops; the loop runs until the spine is stable."""
+    trace: dict[str, str] = {}
+    queried: set[str] = set()
+    while True:
+        spine_nodes = spine(nix, result, trace)
+        top = spine_nodes[0].path
+        if not top.endswith(".drv"):
+            raise DyndrvError(
+                f"no eval-made top for {short(top)}; cannot compute the paper"
+            )
+        spine_drvs = [n.path for n in spine_nodes if n.path.endswith(".drv")]
 
-    The paper is everything evaluation knew: the transitive input closure
-    of the eval top. Every other drv in the realized closure was
-    discovered mid-build — as an output of another node (drv-out) or by
-    instantiation inside a build (instantiate).
-    """
-    spine_nodes = spine(nix, result)
-    top = spine_nodes[0].path
-    if not top.endswith(".drv"):
-        raise DyndrvError(
-            f"no eval-made top for {short(top)}; cannot compute the paper"
-        )
-    spine_drvs = [n.path for n in spine_nodes if n.path.endswith(".drv")]
+        closure = input_closure(nix, spine_drvs)
 
-    closure = input_closure(nix, spine_drvs)
+        # Reachability from top through the complete closure; marking
+        # during the fetch walk would miss co-parented paper chains.
+        paper: set[str] = set()
+        queue: list[str] = [top]
+        while queue:
+            drv = queue.pop()
+            if drv in paper:
+                continue
+            paper.add(drv)
+            queue += closure.get(drv, {}).get("inputs", [])
 
-    # The paper is reachability from top through the complete closure.
-    # Marking during the fetch walk is wrong: a co-parented drv is
-    # fetched via its earliest parent, which may be off-paper, so the
-    # paper parent can land in a later batch.
-    paper: set[str] = set()
-    queue: list[str] = [top]
-    while queue:
-        drv = queue.pop()
-        if drv in paper:
-            continue
-        paper.add(drv)
-        queue += closure.get(drv, {}).get("inputs", [])
+        produced_by: dict[str, str] = {}
+        for node in spine_nodes:
+            if node.deriver:
+                produced_by[node.path] = node.deriver
+        for drv, info in closure.items():
+            for out in info.get("outputs", []):
+                if out not in produced_by:
+                    produced_by[out] = drv
 
-    produced_by: dict[str, str] = {}
-    for node in spine_nodes:
-        if node.deriver:
-            produced_by[node.path] = node.deriver
-    for drv, info in closure.items():
-        for out in info.get("outputs", []):
-            if out not in produced_by:
-                produced_by[out] = drv
+        # Query traces only where the other oracles are silent; wide IA
+        # graphs have no realisations, so a full sweep buys nothing.
+        worth_querying = spine_drvs + [d for d in closure if d not in paper]
+        fresh = [d for d in worth_querying if d not in queried]
+        queried.update(fresh)
+        trace.update(nix.build_traces(fresh))
+        if spine(nix, result, trace) == spine_nodes:
+            break
 
+    produced_by = {**produced_by, **trace}
     kinds: dict[str, str] = {}
     for drv in closure:
         if drv in paper:
@@ -277,15 +289,8 @@ class Diff:
 
 
 def diff_graphs(a: Graph, b: Graph) -> Diff:
-    """
-    Compare two realized graphs by store-path identity.
-
-    Content addressing makes path identity meaningful: a path present in
-    both is the identical artifact, carried over — a cache hit for B. A
-    path new in B was built or substituted fresh; a path gone from B was
-    invalidated or pruned. Kinds are read from the side the drv belongs
-    to, so an added drv reports B's stratum and a removed one A's.
-    """
+    """Compare by store-path identity: carried = cache hit for B,
+    added = fresh work, removed = invalidated or pruned."""
     a_drvs = a.paper | set(a.kinds)
     b_drvs = b.paper | set(b.kinds)
     return Diff(
@@ -306,16 +311,9 @@ class Issue:
 
 
 def verify_graphs(a: Graph, b: Graph) -> list[Issue]:
-    """
-    Mismatches between two realized graphs built from the same input.
-
-    Empty means identical: same spine order, same paper, same kinds.
-    Static Nix guarantees this by construction — evaluation is pure, so
-    the graph is a function of the input. Dynamic derivations lose that
-    guarantee: the graph is discovered mid-build and can be data-
-    dependent (the dice chain is random by design). This is the check
-    that gets it back, a posteriori.
-    """
+    """Structural mismatches between two runs of the same input: spine
+    order, paper, kinds. Static Nix gets this by purity; dynamic graphs
+    are discovered mid-build and can be data-dependent."""
     issues: list[Issue] = []
     a_spine = [n.path for n in a.spine]
     b_spine = [n.path for n in b.spine]
@@ -581,12 +579,7 @@ def summary(
     result: str = typer.Argument(help="store path of a build result"),
     as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
 ):
-    """One-line receipt: N drvs, M dynamic edges, K built locally, S substituted.
-
-    Built vs substituted is inferred from build-log presence: Nix records
-    nothing else, and a log is only written by a local build. A path
-    substituted once and later rebuilt counts as built.
-    """
+    """One-line receipt: N drvs, M dynamic edges, K built locally, S substituted."""
     nix = NixStore()
     try:
         r = summarize(nix, result)
@@ -605,14 +598,7 @@ def diff(
     b: str = typer.Argument(help="store path of result B (the later build)"),
     as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
 ):
-    """What re-ran between two builds, as a receipt.
-
-    Graphs are compared by store-path identity: a path present in both
-    is the identical artifact, carried over — a cache hit for B. A path
-    new in B was built or substituted fresh; a path gone from B was
-    invalidated or pruned. The receipt pair gives the scale, the
-    carried/added/removed line gives the work.
-    """
+    """What re-ran between two builds, as a receipt."""
     nix = NixStore()
     try:
         ga = build_graph(nix, a)
@@ -637,15 +623,7 @@ def verify(
 ):
     """Did two builds of the same input discover the same graph?
 
-    Static Nix guarantees this by construction: evaluation is pure, so
-    the graph is a function of the input. Dynamic derivations lose the
-    guarantee — the graph is discovered mid-build and can be data-
-    dependent (the dice chain is random by design). PASS is exit 0;
-    FAIL lists the mismatches and exits 1, for CI.
-
-    Both results must live in the same store. The claim that the two
-    inputs are the same is yours to make; this checks its consequence.
-    """
+    PASS is exit 0; FAIL lists the mismatches and exits 1, for CI."""
     nix = NixStore()
     try:
         ga = build_graph(nix, a)
