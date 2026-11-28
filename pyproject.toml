@@ -1,0 +1,14 @@
+[build-system]
+requires = ["flit-core"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "dyndrv"
+version = "0.0.1"
+description = "Post-hoc introspection for dynamic-derivation build graphs"
+requires-python = ">=3.10"
+dependencies = ["typer"]
+
+
+[project.scripts]
+dyndrv = "dyndrv:main"
