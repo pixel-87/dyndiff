@@ -124,11 +124,18 @@ class NixStore:
         ]
 
     def build_installable(self, installable: str) -> str:
-        """Build an installable, return its output path."""
-        out = self._run_nix(
-            "build", installable, "--no-link", "--print-out-paths"
-        )
-        return out.strip().splitlines()[-1]
+        """Build an installable, streaming stderr for progress, and return its
+        output path."""
+        cmd = ["nix", "build", installable, "--no-link", "--print-out-paths"]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
+        if proc.returncode != 0:
+            raise DyndrvError(
+                f"{' '.join(cmd)} failed (exit {proc.returncode})"
+            )
+        lines = proc.stdout.strip().splitlines()
+        if not lines:
+            raise DyndrvError(f"{' '.join(cmd)}: no output path")
+        return lines[-1]
 
     def deriver(self, path: str) -> str | None:
         out = self._run("--query", "--deriver", path)
@@ -678,14 +685,17 @@ def render_trace_receipt(r: TraceReceipt) -> str:
 
 
 def trace_to_json(
-    installable: str, result: str, entries: list[dict[str, str]], r: TraceReceipt
+    installable: str,
+    result: str | None,
+    entries: list[dict[str, str]],
+    r: TraceReceipt,
 ) -> dict[str, object]:
-    return {
-        "installable": installable,
-        "result": result,
-        "entries": entries,
-        "receipt": vars(r),
-    }
+    out: dict[str, object] = {"installable": installable}
+    if result is not None:
+        out["result"] = result
+    out["entries"] = entries
+    out["receipt"] = vars(r)
+    return out
 
 
 def render_trace_diff(a: TraceReceipt, b: TraceReceipt, d: TraceDiff) -> str:
@@ -836,6 +846,11 @@ def verify(
 def trace(
     installable: str = typer.Argument(help="installable of a dynamic build"),
     as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
+    no_build: bool = typer.Option(
+        False,
+        "--no-build",
+        help="skip `nix build` and query existing build-trace entries directly",
+    ),
 ):
     """Receipt for a dynamic build's realized graph, read from the
     build-trace table. For builder-rpc builds the store records no
@@ -843,7 +858,7 @@ def trace(
     the --json output to diff two builds later."""
     nix = NixStore()
     try:
-        result = nix.build_installable(installable)
+        result = None if no_build else nix.build_installable(installable)
         entries = nix.trace_closure(installable)
         r = trace_receipt(nix, entries)
         if as_json:
