@@ -558,7 +558,7 @@ def render_diff(a: Receipt, b: Receipt, d: Diff) -> str:
             lines.append(f"  {short(drv)}  [{entries[drv]}]")
         rest = len(paths) - LIST_CAP
         if rest > 0:
-            lines.append("  … and " + plural(rest, "more"))
+            lines.append(f"  … and {rest} more")
     return "\n".join(lines)
 
 
@@ -707,7 +707,7 @@ def render_trace_diff(a: TraceReceipt, b: TraceReceipt, d: TraceDiff) -> str:
             lines.append(f"  {short(out)}  [{short(entries[out])}]")
         rest = len(paths) - LIST_CAP
         if rest > 0:
-            lines.append("  … and " + plural(rest, "more"))
+            lines.append(f"  … and {rest} more")
     return "\n".join(lines)
 
 
