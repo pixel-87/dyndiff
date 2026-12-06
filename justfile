@@ -1,41 +1,40 @@
-# dyndrv — common commands.
-# System daemon is CppNix 2.35.6 with dynamic-derivations,
-# ca-derivations and recursive-nix enabled — no flags needed.
-# The one daemon-unbuildable specimen is the beer chain (≥2 outputOf
-# hops, see HANDOFF.md).
+# dyndrv — common commands. The system Nix (CppNix 2.36+ with
+# dynamic-derivations, ca-derivations and recursive-nix enabled) needs
+# no flags. Build a specimen (examples/, HANDOFF.md) and pass the
+# printed /nix/store/... path (or an installable for `trace`).
 
 # Walk the deriver spine of a result in your store.
-# e.g. just graph /nix/store/<hash>-thing
 graph result *args:
     python3 dyndrv.py graph {{result}} {{args}}
 
 # Same, with the full realized closure and strata classification.
-graph-full result:
-    python3 dyndrv.py graph {{result}} --full
+graph-full result *args:
+    python3 dyndrv.py graph {{result}} --full {{args}}
 
 # One-line receipt: drvs, kinds, built vs substituted.
-summary result:
-    python3 dyndrv.py summary {{result}}
+summary result *args:
+    python3 dyndrv.py summary {{result}} {{args}}
 
 # What re-ran between two builds, as a receipt.
-diff a b:
-    python3 dyndrv.py diff {{a}} {{b}}
-
-# The canonical MakeNix incrementality demo (one line of hello.c
-# changed; both results built into the real store):
-diff-makenix:
-    python3 dyndrv.py diff \
-        /nix/store/v4hkwn8y4m083gsap6523c0m5r985ygr-result \
-        /nix/store/flqzpyhf6by2rjizr3px3nmbgqvpj0vv-result
+diff a b *args:
+    python3 dyndrv.py diff {{a}} {{b}} {{args}}
 
 # Did two builds of the same input discover the same graph?
 # PASS is exit 0; FAIL lists the mismatches and exits 1 (CI-ready).
-verify a b:
-    python3 dyndrv.py verify {{a}} {{b}}
+verify a b *args:
+    python3 dyndrv.py verify {{a}} {{b}} {{args}}
+
+# Receipt for a builder-rpc dynamic build, read from the build-trace table.
+trace installable *args:
+    python3 dyndrv.py trace {{installable}} {{args}}
+
+# What re-ran between two saved `dyndrv trace --json` closures.
+tracediff a b *args:
+    python3 dyndrv.py tracediff {{a}} {{b}} {{args}}
 
 # Fixture unit tests.
 test:
-    python3 -m unittest discover -s tests -v
+    pytest -v
 
 
 # Flake check and package build. These source from the git tree, so

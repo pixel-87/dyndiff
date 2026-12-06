@@ -9,6 +9,13 @@ description = "Post-hoc introspection for dynamic-derivation build graphs"
 requires-python = ">=3.10"
 dependencies = ["typer"]
 
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
 
 [project.scripts]
 dyndrv = "dyndrv:main"

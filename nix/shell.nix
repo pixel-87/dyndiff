@@ -5,7 +5,10 @@
   mkShellNoCC,
 }:
 let
-  python = python3.withPackages (ps: [ ps.typer ]);
+  python = python3.withPackages (ps: [
+    ps.typer
+    ps.pytest
+  ]);
 in
 mkShellNoCC {
   packages = [

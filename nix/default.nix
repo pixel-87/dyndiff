@@ -11,6 +11,7 @@ python3Packages.buildPythonApplication {
   format = "pyproject";
   build-system = [ python3Packages.flit-core ];
   dependencies = [ python3Packages.typer ];
+  nativeCheckInputs = [ python3Packages.pytestCheckHook ];
 
   pythonImportsCheck = [ "dyndrv" ];
 
