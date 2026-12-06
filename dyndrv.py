@@ -38,6 +38,7 @@ class _ShowJSON(TypedDict):
 class Node:
     path: str
     deriver: str | None  # store path of the producing .drv, None when eval-made
+    missing: bool = False  # True when the .drv path is not in the store (substituted/GC'd)
 
 
 class NixStore:
@@ -192,13 +193,19 @@ def spine(
         if cur in seen:
             raise DyndrvError(f"deriver cycle detected at {cur}")
         seen.add(cur)
-        parent = nix.deriver(cur)
+        try:
+            parent = nix.deriver(cur)
+        except DyndrvError as err:
+            if bottom_up and "is not valid" in str(err):
+                bottom_up.append(Node(path=cur, deriver=None, missing=True))
+                break
+            raise
         if parent is None:
             parent = trace_producers.get(cur)
         bottom_up.append(Node(path=cur, deriver=parent))
         cur = parent
     top = bottom_up[-1]
-    if top.path.endswith(".drv") and top.deriver is None:
+    if top.path.endswith(".drv") and top.deriver is None and not top.missing:
         drv_refs = [r for r in nix.referrers(top.path) if r.endswith(".drv")]
         if drv_refs and all(
             (nix.deriver(r) or trace_producers.get(r)) is not None
@@ -254,7 +261,13 @@ def build_graph(nix: NixStore, result: str) -> Graph:
     queried: set[str] = set()
     while True:
         spine_nodes = spine(nix, result, trace)
-        top = spine_nodes[0].path
+        top_node = spine_nodes[0]
+        top = top_node.path
+        if top_node.missing:
+            raise DyndrvError(
+                f"deriver {short(top)} is not in the store "
+                + "(substituted or GC'd); cannot walk its closure"
+            )
         if not top.endswith(".drv"):
             raise DyndrvError(
                 f"no eval-made top for {short(top)}; cannot compute the paper"
@@ -325,7 +338,7 @@ def blind_spot_warning(g: Graph) -> str | None:
 def spine_blind_spot_warning(nix: NixStore, nodes: list[Node]) -> str | None:
     """Check whether a bare 2-node spine (eval top -> out) hides a
     resolved CA, builder-rpc, or unlinked dynamic derivation."""
-    if len(nodes) != 2 or not nodes[0].path.endswith(".drv"):
+    if len(nodes) != 2 or not nodes[0].path.endswith(".drv") or nodes[0].missing:
         return None
     top = nodes[0].path
     info = nix.drv_info([top]).get(top, {})
@@ -464,7 +477,12 @@ def spine_lines(nodes: list[Node]) -> list[str]:
     lines: list[str] = []
     for i, node in enumerate(nodes):
         if i == 0:
-            mark = "eval" if node.path.endswith(".drv") else "no-deriver"
+            if node.missing:
+                mark = "missing-drv"
+            elif node.path.endswith(".drv"):
+                mark = "eval"
+            else:
+                mark = "no-deriver"
             pad = ""
         elif is_drv_out(node):
             mark = "drv-out"
@@ -480,14 +498,20 @@ def render(nodes: list[Node]) -> str:
     lines = spine_lines(nodes)
     drv_outs = sum(1 for n in nodes[1:] if is_drv_out(n))
     lines.append("")
-    if nodes[0].path.endswith(".drv"):
+    if nodes[0].missing:
         lines.append(
-            f"{len(nodes)} nodes, {plural(drv_outs, 'drv-out')}, "
+            f"{plural(len(nodes), 'node')}, {plural(drv_outs, 'drv-out')}; "
+            + f"deriver {short(nodes[0].path)} is not in the store "
+            + "(substituted or GC'd)"
+        )
+    elif nodes[0].path.endswith(".drv"):
+        lines.append(
+            f"{plural(len(nodes), 'node')}, {plural(drv_outs, 'drv-out')}, "
             + "1 eval-made top (Nix reports no deriver for it)"
         )
     else:
         lines.append(
-            f"{len(nodes)} nodes, {plural(drv_outs, 'drv-out')}; "
+            f"{plural(len(nodes), 'node')}, {plural(drv_outs, 'drv-out')}; "
             + f"no deriver recorded for {short(nodes[0].path)}"
         )
     return "\n".join(lines)
@@ -518,7 +542,14 @@ def render_full(g: Graph) -> str:
 
 
 def node_json(n: Node) -> dict[str, object]:
-    return {"path": n.path, "deriver": n.deriver, "drv_out": is_drv_out(n)}
+    out: dict[str, object] = {
+        "path": n.path,
+        "deriver": n.deriver,
+        "drv_out": is_drv_out(n),
+    }
+    if n.missing:
+        out["missing"] = True
+    return out
 
 
 def to_json(
