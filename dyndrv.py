@@ -113,6 +113,12 @@ class NixStore:
 
 
 @dataclass
+class TraceCounts:
+    drvs: int
+    outputs: int
+
+
+@dataclass
 class TraceReceipt:
     drvs: int
     outputs: int
@@ -125,6 +131,14 @@ class TraceDiff:
     carried: int
     added: dict[str, str]  # out -> drv, read from B
     removed: dict[str, str]  # out -> drv, read from A
+
+
+def trace_counts(entries: list[dict[str, str]]) -> TraceCounts:
+    """Pure counts for a saved trace closure (portable across machines)."""
+    return TraceCounts(
+        drvs=len({e["drv"] for e in entries}),
+        outputs=len({e["out"] for e in entries}),
+    )
 
 
 def trace_receipt(nix: NixStore, entries: list[dict[str, str]]) -> TraceReceipt:
@@ -750,12 +764,16 @@ def trace_to_json(
 LIST_CAP = 20
 
 
+def render_trace_counts(c: TraceCounts) -> str:
+    return f"{plural(c.drvs, 'drv')} → {plural(c.outputs, 'output')}"
+
+
 def render_trace_diff(
-    a: TraceReceipt, b: TraceReceipt, d: TraceDiff, limit: int | None = LIST_CAP
+    a: TraceCounts, b: TraceCounts, d: TraceDiff, limit: int | None = LIST_CAP
 ) -> str:
     lines: list[str] = [
-        "A: " + render_trace_receipt(a),
-        "B: " + render_trace_receipt(b),
+        "A: " + render_trace_counts(a),
+        "B: " + render_trace_counts(b),
         "",
         f"{plural(len(d.added), 'added output')}, "
         + f"{plural(len(d.removed), 'removed output')}, "
@@ -777,7 +795,7 @@ def render_trace_diff(
 
 
 def trace_diff_to_json(
-    a: TraceReceipt, b: TraceReceipt, d: TraceDiff
+    a: TraceCounts, b: TraceCounts, d: TraceDiff
 ) -> dict[str, object]:
     return {
         "a": vars(a),
@@ -848,19 +866,18 @@ def diff(
 ):
     """What re-ran between two dynamic builds, from saved trace closures:
     carried = identical artifact (cache hit for B)."""
-    nix = NixStore()
     try:
         with open(a) as fa, open(b) as fb:
             ja = cast(dict[str, Any], json.load(fa))
             jb = cast(dict[str, Any], json.load(fb))
-        ra = trace_receipt(nix, ja["entries"])
-        rb = trace_receipt(nix, jb["entries"])
+        ca = trace_counts(ja["entries"])
+        cb = trace_counts(jb["entries"])
         d = diff_traces(ja["entries"], jb["entries"])
         if as_json:
-            typer.echo(json.dumps(trace_diff_to_json(ra, rb, d), indent=2))
+            typer.echo(json.dumps(trace_diff_to_json(ca, cb, d), indent=2))
         else:
             typer.echo(
-                render_trace_diff(ra, rb, d, limit=None if show_all else limit)
+                render_trace_diff(ca, cb, d, limit=None if show_all else limit)
             )
     except (OSError, json.JSONDecodeError, KeyError) as err:
         typer.secho(f"error: not a trace file: {err}", fg=typer.colors.RED, err=True)

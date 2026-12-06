@@ -33,8 +33,8 @@ dyndrv why before.json after.json addr2line
 ### `dyndrv diff` (one-line C edit on OpenSSL via `nixgg`)
 
 ```text
-A: 2233 drvs → 2234 outputs — 2233 built locally, 0 substituted
-B: 2233 drvs → 2234 outputs — 2233 built locally, 0 substituted
+A: 2233 drvs → 2234 outputs
+B: 2233 drvs → 2234 outputs
 
 16 added outputs, 16 removed outputs, 2218 carried over
 ```

@@ -104,8 +104,8 @@ class TraceTests(unittest.TestCase):
 
 class TraceDiffTests(unittest.TestCase):
     def _sample(self, n=25):
-        ra = dyndrv.TraceReceipt(drvs=1, outputs=1, built=1, substituted=0)
-        rb = dyndrv.TraceReceipt(drvs=n, outputs=n, built=n, substituted=0)
+        ca = dyndrv.TraceCounts(drvs=1, outputs=1)
+        cb = dyndrv.TraceCounts(drvs=n, outputs=n)
         d = dyndrv.TraceDiff(
             carried=1,
             added={
@@ -114,7 +114,7 @@ class TraceDiffTests(unittest.TestCase):
             },
             removed={},
         )
-        return ra, rb, d
+        return ca, cb, d
 
     def test_diff_traces_classifies_carried_added_removed(self):
         a = [
