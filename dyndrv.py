@@ -200,10 +200,13 @@ def spine(
     top = bottom_up[-1]
     if top.path.endswith(".drv") and top.deriver is None:
         drv_refs = [r for r in nix.referrers(top.path) if r.endswith(".drv")]
-        if drv_refs:
+        if drv_refs and all(
+            (nix.deriver(r) or trace_producers.get(r)) is not None
+            for r in drv_refs
+        ):
             raise DyndrvError(
-                f"{short(top.path)} is referenced by {short(drv_refs[0])}: "
-                + "not an eval-made top"
+                f"{short(top.path)} is referenced only by build-emitted "
+                + f"{short(drv_refs[0])}: not an eval-made top"
             )
     bottom_up.reverse()
     return bottom_up
