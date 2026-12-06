@@ -460,10 +460,19 @@ def verify_graphs(a: Graph, b: Graph) -> list[Issue]:
 
 
 def canonical_path(path: str) -> str:
-    """Resolve symlinks (e.g. ./result) and strip trailing slashes."""
-    if os.path.exists(path) or os.path.islink(path):
-        return os.path.realpath(path)
-    return path.rstrip("/") or path
+    """Resolve external symlinks (e.g. ./result) and strip trailing slashes,
+    stopping once the path is a Nix store object under /nix/store/."""
+    cur = path.rstrip("/") or path
+    seen: set[str] = set()
+    while not cur.startswith("/nix/store/") and os.path.islink(cur):
+        if cur in seen:
+            break
+        seen.add(cur)
+        target = os.readlink(cur)
+        if not os.path.isabs(target):
+            target = os.path.normpath(os.path.join(os.path.dirname(cur), target))
+        cur = target.rstrip("/") or target
+    return cur
 
 
 def short(path: str) -> str:
