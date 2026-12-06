@@ -156,5 +156,125 @@ class TraceDiffTests(unittest.TestCase):
         self.assertEqual(dyndrv.short("/nix/store/abc-foo/"), "abc-foo")
 
 
+class WhyTests(unittest.TestCase):
+    class FakeWhyNix:
+        def __init__(self, details):
+            self.details = details
+
+        def drv_details(self, drvs):
+            return {d: self.details[d] for d in drvs if d in self.details}
+
+    def _drv(self, builder, srcs=(), drvs=(), env=None, args=()):
+        return {
+            "builder": builder,
+            "system": "x86_64-linux",
+            "args": list(args),
+            "inputs": {
+                "srcs": [s.removeprefix("/nix/store/") for s in srcs],
+                "drvs": {d.removeprefix("/nix/store/"): {} for d in drvs},
+            },
+            "env": env or {},
+        }
+
+    def test_root_cause_vs_cascaded_rebuild(self):
+        # mem.o changed because mem.c changed (root); app changed ONLY because
+        # mem.o changed (cascaded).
+        src_a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-mem.c"
+        src_b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-mem.c"
+        obj_a = "/nix/store/11111111111111111111111111111111-mem.o"
+        obj_b = "/nix/store/22222222222222222222222222222222-mem.o"
+        obj_da = "/nix/store/11111111111111111111111111111111-mem.o.drv"
+        obj_db = "/nix/store/22222222222222222222222222222222-mem.o.drv"
+        app_a = "/nix/store/33333333333333333333333333333333-app"
+        app_b = "/nix/store/44444444444444444444444444444444-app"
+        app_da = "/nix/store/33333333333333333333333333333333-app.drv"
+        app_db = "/nix/store/44444444444444444444444444444444-app.drv"
+        cc = "/nix/store/cccccccccccccccccccccccccccccccc-gcc/bin/gcc"
+
+        nix = self.FakeWhyNix(
+            {
+                obj_da: self._drv(cc, srcs=[src_a]),
+                obj_db: self._drv(cc, srcs=[src_b]),
+                app_da: self._drv(cc, srcs=[obj_a]),
+                app_db: self._drv(cc, srcs=[obj_b]),
+            }
+        )
+        entries_a = [{"drv": obj_da, "out": obj_a}, {"drv": app_da, "out": app_a}]
+        entries_b = [{"drv": obj_db, "out": obj_b}, {"drv": app_db, "out": app_b}]
+
+        report = dyndrv.analyze_why(nix, entries_a, entries_b)
+        by_name = {p.name: p for p in report.pairs}
+        self.assertTrue(by_name["mem.o"].has_root_cause)
+        self.assertFalse(by_name["mem.o"].cascaded_only)
+        self.assertTrue(by_name["app"].cascaded_only)
+        self.assertEqual(
+            report.root_causes,
+            [("inputSrc: mem.c (aaaaaaaa… → bbbbbbbb…)", 1)],
+        )
+
+        rendered = dyndrv.render_why(report)
+        self.assertIn("1 cascaded-only", rendered)
+        self.assertIn("inputSrc (cascaded): mem.o", rendered)
+
+    def test_multi_instance_name_pairs_by_builder_shape(self):
+        # Two drvs share the same output name (env-wrap vs rustc) with reversed
+        # hash sort order between A and B.
+        wrap_a = "/nix/store/11111111111111111111111111111111-serde"
+        lib_a = "/nix/store/99999999999999999999999999999999-serde"
+        wrap_da = "/nix/store/11111111111111111111111111111111-serde.drv"
+        lib_da = "/nix/store/99999999999999999999999999999999-serde.drv"
+
+        lib_b = "/nix/store/22222222222222222222222222222222-serde"
+        wrap_b = "/nix/store/88888888888888888888888888888888-serde"
+        lib_db = "/nix/store/22222222222222222222222222222222-serde.drv"
+        wrap_db = "/nix/store/88888888888888888888888888888888-serde.drv"
+
+        nix = self.FakeWhyNix(
+            {
+                wrap_da: self._drv("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-env-wrap/bin/env-wrap"),
+                wrap_db: self._drv("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-env-wrap/bin/env-wrap"),
+                lib_da: self._drv("/nix/store/cccccccccccccccccccccccccccccccc-rustc-1.98/bin/rustc"),
+                lib_db: self._drv("/nix/store/dddddddddddddddddddddddddddddddd-rustc-1.97/bin/rustc"),
+            }
+        )
+        report = dyndrv.analyze_why(
+            nix,
+            [{"drv": wrap_da, "out": wrap_a}, {"drv": lib_da, "out": lib_a}],
+            [{"drv": lib_db, "out": lib_b}, {"drv": wrap_db, "out": wrap_b}],
+        )
+        pairs = {(p.drv_a, p.drv_b) for p in report.pairs}
+        self.assertEqual(pairs, {(wrap_da, wrap_db), (lib_da, lib_db)})
+
+    def test_same_drv_different_output_flags_nondeterminism(self):
+        drv = "/nix/store/11111111111111111111111111111111-flaky.drv"
+        out_a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-flaky"
+        out_b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-flaky"
+        report = dyndrv.analyze_why(
+            self.FakeWhyNix({}),
+            [{"drv": drv, "out": out_a}],
+            [{"drv": drv, "out": out_b}],
+        )
+        self.assertEqual(len(report.pairs), 1)
+        self.assertTrue(report.pairs[0].same_drv)
+        self.assertIn("non-deterministic", dyndrv.render_why(report))
+
+    def test_missing_drv_and_filter_and_json(self):
+        da = "/nix/store/11111111111111111111111111111111-foo.drv"
+        db = "/nix/store/22222222222222222222222222222222-foo.drv"
+        oa = "/nix/store/11111111111111111111111111111111-foo"
+        ob = "/nix/store/22222222222222222222222222222222-foo"
+        report = dyndrv.analyze_why(
+            self.FakeWhyNix({}),
+            [{"drv": da, "out": oa}],
+            [{"drv": db, "out": ob}],
+            target="foo",
+        )
+        self.assertTrue(report.pairs[0].missing)
+        self.assertIn("missing from store", dyndrv.render_why(report, detailed=True))
+        j = dyndrv.why_to_json(report)
+        self.assertEqual(len(j["pairs"]), 1)
+        self.assertTrue(j["pairs"][0]["missing"])
+
+
 if __name__ == "__main__":
     unittest.main()

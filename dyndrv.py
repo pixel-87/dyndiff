@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import subprocess
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
 
@@ -58,16 +60,51 @@ class NixStore:
             raise DyndrvError(f"{' '.join(cmd)}: no output path")
         return lines[-1]
 
-    def build_log(self, drv: str) -> bool:
-        """A build log is only written by a local build — the sole provenance
-        signal Nix records. Flight-recorder semantics: substituted-then-rebuilt
-        counts as built."""
-        root = "/nix/var/log/nix/drvs"
+    def _store_root(self) -> str:
         remote = os.environ.get("NIX_REMOTE", "")
         if remote:
             roots = parse_qs(urlsplit(remote).query).get("root")
             if roots:
-                root = roots[0].rstrip("/") + "/nix/var/log/nix/drvs"
+                return roots[0].rstrip("/")
+        return ""
+
+    def path_exists(self, store_path: str) -> bool:
+        return os.path.exists(self._store_root() + store_path)
+
+    def _query_drv_chunk(
+        self, chunk: list[str], out: dict[str, dict[str, Any]]
+    ) -> None:
+        try:
+            raw = cast(
+                dict[str, Any],
+                json.loads(self._run_nix("derivation", "show", *chunk)),
+            )
+        except DyndrvError as err:
+            if "is not valid" not in str(err):
+                raise
+            if len(chunk) == 1:
+                return
+            mid = len(chunk) // 2
+            self._query_drv_chunk(chunk[:mid], out)
+            self._query_drv_chunk(chunk[mid:], out)
+            return
+        for key, drv in raw.get("derivations", {}).items():
+            out["/nix/store/" + key] = drv
+
+    def drv_details(self, drvs: list[str]) -> dict[str, dict[str, Any]]:
+        """Batched `nix derivation show` for existing drvs in the store.
+        Missing/GC'd drvs are omitted rather than failing the whole query."""
+        existing = [d for d in dict.fromkeys(drvs) if self.path_exists(d)]
+        out: dict[str, dict[str, Any]] = {}
+        for i in range(0, len(existing), 100):
+            self._query_drv_chunk(existing[i : i + 100], out)
+        return out
+
+    def build_log(self, drv: str) -> bool:
+        """A build log is only written by a local build — the sole provenance
+        signal Nix records. Flight-recorder semantics: substituted-then-rebuilt
+        counts as built."""
+        root = self._store_root() + "/nix/var/log/nix/drvs"
         name = drv.rsplit("/", 1)[-1]
         for suffix in (".bz2", ".xz", ".gz", ""):
             if os.path.exists(f"{root}/{name[:2]}/{name[2:]}{suffix}"):
@@ -121,6 +158,547 @@ def short(path: str) -> str:
     if len(name) > 64:
         return name[:32] + "…" + name[-24:]
     return name
+
+
+def store_parts(path: str) -> tuple[str, str]:
+    """Split `/nix/store/<32-char>-<name>[/subpath]` into (hash8, name[/subpath])."""
+    p = path.rstrip("/")
+    if p.startswith("/nix/store/"):
+        rest = p[len("/nix/store/") :]
+        if len(rest) > 33 and rest[32] == "-":
+            return rest[:8], rest[33:]
+    return "", short(p)
+
+
+def store_name(path: str) -> str:
+    _, name = store_parts(path)
+    return name
+
+
+def format_path_change(a: str, b: str) -> str:
+    ha, na = store_parts(a)
+    hb, nb = store_parts(b)
+    if na == nb and ha and hb:
+        return f"{na} ({ha}… → {hb}…)"
+    return f"{na} → {nb}"
+
+
+def compact_value(s: str, max_len: int = 120) -> str:
+    """Shorten /nix/store/<32-char>- prefixes and cap long values for display."""
+    out: list[str] = []
+    i = 0
+    prefix = "/nix/store/"
+    while True:
+        idx = s.find(prefix, i)
+        if idx == -1:
+            out.append(s[i:])
+            break
+        out.append(s[i:idx])
+        rest = s[idx + len(prefix) :]
+        if len(rest) > 33 and rest[32] == "-":
+            out.append(rest[:8] + "…-")
+            i = idx + len(prefix) + 33
+        else:
+            out.append(prefix)
+            i = idx + len(prefix)
+    compact = "".join(out)
+    if len(compact) > max_len:
+        return compact[: max_len - 1] + "…"
+    return compact
+
+
+@dataclass
+class InputChange:
+    kind: str  # "inputSrc" | "inputDrv"
+    change: str  # "changed" | "added" | "removed"
+    label: str
+    a: str | None = None
+    b: str | None = None
+    cascaded: bool = False
+
+
+@dataclass
+class DrvWhy:
+    name: str
+    outputs: list[str]
+    drv_a: str
+    drv_b: str
+    same_drv: bool = False
+    missing: bool = False
+    builder: tuple[str, str] | None = None
+    system: tuple[str, str] | None = None
+    inputs: list[InputChange] = field(default_factory=list)
+    env: list[tuple[str, str | None, str | None]] = field(default_factory=list)
+    args: list[tuple[str, str | None, str | None]] = field(default_factory=list)
+
+    @property
+    def has_root_cause(self) -> bool:
+        if self.same_drv or self.missing:
+            return False
+        return bool(
+            self.builder
+            or self.system
+            or any(not ic.cascaded for ic in self.inputs)
+            or self.env
+            or self.args
+        )
+
+    @property
+    def cascaded_only(self) -> bool:
+        return (
+            not self.same_drv
+            and not self.missing
+            and not self.builder
+            and not self.system
+            and not self.env
+            and not self.args
+            and bool(self.inputs)
+            and all(ic.cascaded for ic in self.inputs)
+        )
+
+
+@dataclass
+class WhyReport:
+    pairs: list[DrvWhy]
+    unpaired_added: dict[str, str]
+    unpaired_removed: dict[str, str]
+    root_causes: list[tuple[str, int]]
+
+
+def _pair_store_sets(
+    kind: str,
+    only_a: set[str],
+    only_b: set[str],
+    trace_changed: set[str],
+) -> list[InputChange]:
+    by_a: dict[str, list[str]] = {}
+    by_b: dict[str, list[str]] = {}
+    for p in sorted(only_a):
+        by_a.setdefault(store_name(p), []).append(p)
+    for p in sorted(only_b):
+        by_b.setdefault(store_name(p), []).append(p)
+
+    changes: list[InputChange] = []
+    for name in sorted(by_a.keys() | by_b.keys()):
+        la = by_a.get(name, [])
+        lb = by_b.get(name, [])
+        n_pair = min(len(la), len(lb))
+        for pa, pb in zip(la[:n_pair], lb[:n_pair]):
+            changes.append(
+                InputChange(
+                    kind=kind,
+                    change="changed",
+                    label=format_path_change(pa, pb),
+                    a=pa,
+                    b=pb,
+                    cascaded=(pa in trace_changed or pb in trace_changed),
+                )
+            )
+        for pa in la[n_pair:]:
+            changes.append(
+                InputChange(
+                    kind=kind,
+                    change="removed",
+                    label=f"- {store_name(pa)}",
+                    a=pa,
+                    cascaded=(pa in trace_changed),
+                )
+            )
+        for pb in lb[n_pair:]:
+            changes.append(
+                InputChange(
+                    kind=kind,
+                    change="added",
+                    label=f"+ {store_name(pb)}",
+                    b=pb,
+                    cascaded=(pb in trace_changed),
+                )
+            )
+    return changes
+
+
+def _diff_args(
+    args_a: list[str], args_b: list[str]
+) -> list[tuple[str, str | None, str | None]]:
+    diffs: list[tuple[str, str | None, str | None]] = []
+    sm = difflib.SequenceMatcher(None, args_a, args_b)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            continue
+        if tag == "replace" and (i2 - i1) == (j2 - j1):
+            for a_item, b_item in zip(args_a[i1:i2], args_b[j1:j2]):
+                diffs.append(("changed", a_item, b_item))
+        elif tag == "replace":
+            diffs.append(
+                ("changed", " ".join(args_a[i1:i2]), " ".join(args_b[j1:j2]))
+            )
+        elif tag == "delete":
+            for a_item in args_a[i1:i2]:
+                diffs.append(("removed", a_item, None))
+        elif tag == "insert":
+            for b_item in args_b[j1:j2]:
+                diffs.append(("added", None, b_item))
+    return diffs
+
+
+def _drv_shape_key(
+    drv: str, details: dict[str, dict[str, Any]]
+) -> tuple[str, tuple[str, ...]]:
+    """Structural signature to pair multi-instance drvs of the same name
+    (e.g. a crate's build-script env-wrap vs its rustc lib build)."""
+    d = details.get(drv)
+    if not d:
+        return ("", ())
+    builder = d.get("builder", "")
+    exe = builder.rsplit("/", 1)[-1] if isinstance(builder, str) else ""
+    stable_args = tuple(
+        a
+        for a in cast(list[str], d.get("args", []))
+        if "/nix/store/" not in a and not a.startswith("metadata=")
+    )
+    return (exe, stable_args)
+
+
+def _pair_by_key(
+    la: list[tuple[str, str]],
+    lb: list[tuple[str, str]],
+    key_fn,
+) -> tuple[
+    list[tuple[tuple[str, str], tuple[str, str]]],
+    list[tuple[str, str]],
+    list[tuple[str, str]],
+]:
+    b_buckets: dict[object, list[int]] = {}
+    for idx, item in enumerate(lb):
+        b_buckets.setdefault(key_fn(item), []).append(idx)
+    paired: list[tuple[tuple[str, str], tuple[str, str]]] = []
+    used_a: set[int] = set()
+    used_b: set[int] = set()
+    for ia, item_a in enumerate(la):
+        bucket = b_buckets.get(key_fn(item_a))
+        if bucket:
+            ib = bucket.pop(0)
+            used_a.add(ia)
+            used_b.add(ib)
+            paired.append((item_a, lb[ib]))
+    rem_a = [item for i, item in enumerate(la) if i not in used_a]
+    rem_b = [item for i, item in enumerate(lb) if i not in used_b]
+    return paired, rem_a, rem_b
+
+
+def analyze_why(
+    nix: NixStore,
+    a_entries: list[dict[str, str]],
+    b_entries: list[dict[str, str]],
+    target: str | None = None,
+) -> WhyReport:
+    """Pair changed outputs across two traces by name, inspect their .drvs,
+    and separate direct root-cause changes from cascaded rebuilds."""
+    d = diff_traces(a_entries, b_entries)
+    trace_changed = (
+        set(d.added.keys())
+        | set(d.removed.keys())
+        | set(d.added.values())
+        | set(d.removed.values())
+    )
+
+    rem_by_name: dict[str, list[tuple[str, str]]] = {}
+    add_by_name: dict[str, list[tuple[str, str]]] = {}
+    for out, drv in sorted(d.removed.items()):
+        rem_by_name.setdefault(store_name(out), []).append((out, drv))
+    for out, drv in sorted(d.added.items()):
+        add_by_name.setdefault(store_name(out), []).append((out, drv))
+
+    common_names = sorted(rem_by_name.keys() & add_by_name.keys())
+    if target:
+        needle = target.lower()
+        common_names = [
+            n
+            for n in common_names
+            if needle in n.lower()
+            or any(needle in store_name(drv).lower() for _, drv in rem_by_name[n])
+            or any(needle in store_name(drv).lower() for _, drv in add_by_name[n])
+        ]
+
+    to_fetch: list[str] = []
+    for name in common_names:
+        for _, drv in rem_by_name[name]:
+            to_fetch.append(drv)
+        for _, drv in add_by_name[name]:
+            to_fetch.append(drv)
+    details = nix.drv_details(to_fetch)
+
+    raw_pairs: list[tuple[str, str, str, str]] = []  # (name, out_b, drv_a, drv_b)
+    unpaired_added: dict[str, str] = {}
+    unpaired_removed: dict[str, str] = {}
+
+    for name in sorted(rem_by_name.keys() | add_by_name.keys()):
+        if name not in rem_by_name:
+            for out_b, drv_b in add_by_name[name]:
+                unpaired_added[out_b] = drv_b
+            continue
+        if name not in add_by_name:
+            for out_a, drv_a in rem_by_name[name]:
+                unpaired_removed[out_a] = drv_a
+            continue
+        if name not in common_names:
+            continue
+
+        la = list(rem_by_name[name])
+        lb = list(add_by_name[name])
+
+        # 1. Exact same .drv first (non-deterministic CA rebuilds).
+        matched, la, lb = _pair_by_key(la, lb, lambda item: item[1])
+        # 2. Same builder executable + non-store-path args (multi-instance names).
+        if len(la) > 1 or len(lb) > 1:
+            m2, la, lb = _pair_by_key(
+                la, lb, lambda item: _drv_shape_key(item[1], details)
+            )
+            matched.extend(m2)
+            # 3. Same builder executable (e.g. rustc vs env-wrap).
+            m3, la, lb = _pair_by_key(
+                la, lb, lambda item: _drv_shape_key(item[1], details)[0]
+            )
+            matched.extend(m3)
+
+        for (_, drv_a), (out_b, drv_b) in matched:
+            raw_pairs.append((name, out_b, drv_a, drv_b))
+
+        n_pair = min(len(la), len(lb))
+        for (_, drv_a), (out_b, drv_b) in zip(la[:n_pair], lb[:n_pair]):
+            raw_pairs.append((name, out_b, drv_a, drv_b))
+        for out_a, drv_a in la[n_pair:]:
+            unpaired_removed[out_a] = drv_a
+        for out_b, drv_b in lb[n_pair:]:
+            unpaired_added[out_b] = drv_b
+
+    # Deduplicate multi-output drvs (same drv_a, drv_b).
+    grouped: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    for name, out_b, drv_a, drv_b in raw_pairs:
+        key = (drv_a, drv_b)
+        if key not in grouped:
+            grouped[key] = (name, [out_b])
+        else:
+            grouped[key][1].append(out_b)
+
+    pairs: list[DrvWhy] = []
+    cause_counts: Counter[str] = Counter()
+
+    for (drv_a, drv_b), (name, outs) in sorted(
+        grouped.items(), key=lambda kv: (kv[1][0], kv[0])
+    ):
+        if drv_a == drv_b:
+            pairs.append(
+                DrvWhy(
+                    name=name,
+                    outputs=outs,
+                    drv_a=drv_a,
+                    drv_b=drv_b,
+                    same_drv=True,
+                )
+            )
+            cause_counts["non-deterministic (same .drv, different output)"] += 1
+            continue
+
+        sa = details.get(drv_a)
+        sb = details.get(drv_b)
+        if sa is None or sb is None:
+            pairs.append(
+                DrvWhy(
+                    name=name,
+                    outputs=outs,
+                    drv_a=drv_a,
+                    drv_b=drv_b,
+                    missing=True,
+                )
+            )
+            continue
+
+        item = DrvWhy(name=name, outputs=outs, drv_a=drv_a, drv_b=drv_b)
+        ba, bb = sa.get("builder"), sb.get("builder")
+        if ba != bb and isinstance(ba, str) and isinstance(bb, str):
+            item.builder = (ba, bb)
+            cause_counts[f"builder: {format_path_change(ba, bb)}"] += 1
+
+        sys_a, sys_b = sa.get("system"), sb.get("system")
+        if sys_a != sys_b and isinstance(sys_a, str) and isinstance(sys_b, str):
+            item.system = (sys_a, sys_b)
+            cause_counts[f"system: {sys_a} → {sys_b}"] += 1
+
+        in_a = sa.get("inputs", {})
+        in_b = sb.get("inputs", {})
+        srcs_a = {"/nix/store/" + s for s in in_a.get("srcs", [])}
+        srcs_b = {"/nix/store/" + s for s in in_b.get("srcs", [])}
+        drvs_a = {"/nix/store/" + k for k in in_a.get("drvs", {})}
+        drvs_b = {"/nix/store/" + k for k in in_b.get("drvs", {})}
+
+        item.inputs.extend(
+            _pair_store_sets(
+                "inputSrc", srcs_a - srcs_b, srcs_b - srcs_a, trace_changed
+            )
+        )
+        item.inputs.extend(
+            _pair_store_sets(
+                "inputDrv", drvs_a - drvs_b, drvs_b - drvs_a, trace_changed
+            )
+        )
+        for ic in item.inputs:
+            if not ic.cascaded:
+                cause_counts[f"{ic.kind}: {ic.label}"] += 1
+
+        env_a = cast(dict[str, str], sa.get("env", {}))
+        env_b = cast(dict[str, str], sb.get("env", {}))
+        for key in sorted(env_a.keys() | env_b.keys()):
+            va, vb = env_a.get(key), env_b.get(key)
+            if va != vb:
+                item.env.append((key, va, vb))
+                cause_counts[f"env {key}"] += 1
+
+        args_a = cast(list[str], sa.get("args", []))
+        args_b = cast(list[str], sb.get("args", []))
+        if args_a != args_b:
+            item.args = _diff_args(args_a, args_b)
+
+        pairs.append(item)
+
+    root_causes = sorted(cause_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return WhyReport(
+        pairs=pairs,
+        unpaired_added=unpaired_added,
+        unpaired_removed=unpaired_removed,
+        root_causes=root_causes,
+    )
+
+
+def render_why(
+    report: WhyReport,
+    detailed: bool = False,
+    limit: int | None = 10,
+) -> str:
+    n_pairs = len(report.pairs)
+    n_missing = sum(1 for p in report.pairs if p.missing)
+    n_cascaded = sum(1 for p in report.pairs if p.cascaded_only)
+
+    headline = f"{plural(n_pairs, 'paired changed drv')}"
+    extras: list[str] = []
+    if report.unpaired_added:
+        extras.append(f"{len(report.unpaired_added)} unpaired added")
+    if report.unpaired_removed:
+        extras.append(f"{len(report.unpaired_removed)} unpaired removed")
+    if n_missing:
+        extras.append(f"{n_missing} missing from store (GC'd)")
+    if n_cascaded:
+        extras.append(f"{n_cascaded} cascaded-only")
+    if extras:
+        headline += " (" + ", ".join(extras) + ")"
+
+    lines: list[str] = [headline]
+    if n_pairs == 0:
+        return "\n".join(lines)
+
+    if report.root_causes and not detailed:
+        lines.append("")
+        lines.append("top root causes (non-cascaded):")
+        for label, count in report.root_causes[:10]:
+            lines.append(f"  {label}  ({plural(count, 'drv')})")
+        rest_causes = len(report.root_causes) - 10
+        if rest_causes > 0:
+            lines.append(f"  … and {rest_causes} more")
+
+    shown = report.pairs if (detailed or limit is None) else report.pairs[:limit]
+    lines.append("")
+    lines.append("changed derivations:")
+    for p in shown:
+        lines.append(f"  {p.name}:")
+        if p.same_drv:
+            lines.append(
+                f"    non-deterministic: same drv {short(p.drv_a)} produced different output"
+            )
+            continue
+        if p.missing:
+            lines.append("    derivation missing from store (GC'd)")
+            continue
+        if p.builder:
+            lines.append(
+                f"    builder: {format_path_change(p.builder[0], p.builder[1])}"
+            )
+        if p.system:
+            lines.append(f"    system: {p.system[0]} → {p.system[1]}")
+        for ic in p.inputs:
+            tag = " (cascaded)" if ic.cascaded else ""
+            lines.append(f"    {ic.kind}{tag}: {ic.label}")
+        if p.env:
+            if detailed:
+                for k, va, vb in p.env:
+                    if va is None:
+                        lines.append(f"    env +{k}={compact_value(vb or '')}")
+                    elif vb is None:
+                        lines.append(f"    env -{k}={compact_value(va)}")
+                    else:
+                        lines.append(
+                            f"    env {k}: {compact_value(va)} → {compact_value(vb)}"
+                        )
+            else:
+                keys = ", ".join(k for k, _, _ in p.env[:8])
+                extra_env = len(p.env) - 8
+                suffix = f" (+{extra_env} more)" if extra_env > 0 else ""
+                lines.append(f"    env: {keys}{suffix}")
+        if p.args:
+            if detailed:
+                for kind, va, vb in p.args:
+                    if kind == "changed":
+                        lines.append(
+                            f"    arg: {compact_value(va or '')} → {compact_value(vb or '')}"
+                        )
+                    elif kind == "removed":
+                        lines.append(f"    arg -: {compact_value(va or '')}")
+                    else:
+                        lines.append(f"    arg +: {compact_value(vb or '')}")
+            else:
+                lines.append(f"    args: {plural(len(p.args), 'diff')}")
+
+    rest = len(report.pairs) - len(shown)
+    if rest > 0:
+        lines.append(f"  … and {rest} more (pass a name filter or --all)")
+    return "\n".join(lines)
+
+
+def why_to_json(report: WhyReport) -> dict[str, object]:
+    return {
+        "root_causes": [
+            {"cause": label, "count": count}
+            for label, count in report.root_causes
+        ],
+        "pairs": [
+            {
+                "name": p.name,
+                "outputs": p.outputs,
+                "drv_a": p.drv_a,
+                "drv_b": p.drv_b,
+                "same_drv": p.same_drv,
+                "missing": p.missing,
+                "cascaded_only": p.cascaded_only,
+                "builder": list(p.builder) if p.builder else None,
+                "system": list(p.system) if p.system else None,
+                "inputs": [vars(ic) for ic in p.inputs],
+                "env": [
+                    {"key": k, "a": va, "b": vb} for k, va, vb in p.env
+                ],
+                "args": [
+                    {"change": c, "a": va, "b": vb} for c, va, vb in p.args
+                ],
+            }
+            for p in report.pairs
+        ],
+        "unpaired_added": [
+            {"out": out, "drv": drv}
+            for out, drv in sorted(report.unpaired_added.items())
+        ],
+        "unpaired_removed": [
+            {"out": out, "drv": drv}
+            for out, drv in sorted(report.unpaired_removed.items())
+        ],
+    }
 
 
 def plural(n: int, word: str) -> str:
@@ -286,6 +864,48 @@ def diff(
             )
     except (OSError, json.JSONDecodeError, KeyError) as err:
         typer.secho(f"error: not a trace file: {err}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+
+@app.command()
+def why(
+    a: str = typer.Argument(help="--json output of an earlier `dyndrv trace`"),
+    b: str = typer.Argument(help="--json output of a later `dyndrv trace`"),
+    target: str | None = typer.Argument(
+        None, help="optional substring filter on output/drv name for detailed diffs"
+    ),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
+    show_all: bool = typer.Option(
+        False, "--all", help="list all paired changed derivations without truncation"
+    ),
+    limit: int = typer.Option(
+        10, "--limit", help="max changed derivations to list when no filter is given"
+    ),
+):
+    """Explain why derivations rebuilt between two saved `dyndrv trace --json`
+    files by pairing changed outputs and diffing their .drvs (`nix-diff` for
+    dynamic builds)."""
+    nix = NixStore()
+    try:
+        with open(a) as fa, open(b) as fb:
+            ja = cast(dict[str, Any], json.load(fa))
+            jb = cast(dict[str, Any], json.load(fb))
+        report = analyze_why(nix, ja["entries"], jb["entries"], target=target)
+        if as_json:
+            typer.echo(json.dumps(why_to_json(report), indent=2))
+        else:
+            typer.echo(
+                render_why(
+                    report,
+                    detailed=target is not None,
+                    limit=None if show_all else limit,
+                )
+            )
+    except (OSError, json.JSONDecodeError, KeyError) as err:
+        typer.secho(f"error: not a trace file: {err}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+    except DyndrvError as err:
+        typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
 
 

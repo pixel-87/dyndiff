@@ -9,6 +9,10 @@ trace installable *args:
 diff a b *args:
     python3 dyndrv.py diff {{a}} {{b}} {{args}}
 
+# Explain why derivations rebuilt between two saved `dyndrv trace --json` closures.
+why a b *args:
+    python3 dyndrv.py why {{a}} {{b}} {{args}}
+
 # Run unit tests.
 test:
     pytest -v

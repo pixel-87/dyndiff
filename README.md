@@ -12,6 +12,9 @@ Dynamic builds (`nixgg`, `dyn-drvs`, `cargo-dyndrv`, `nix-ninja`) submit fine-gr
 - **`dyndrv diff <A.json> <B.json> [--json] [--all] [--limit N]`**  
   Compares two saved `dyndrv trace --json` closures by output identity, reporting carried-over outputs (cache hits) vs added and removed outputs.
 
+- **`dyndrv why <A.json> <B.json> [target] [--json] [--all] [--limit N]`**  
+  Explains *why* derivations rebuilt (`nix-diff` for dynamic builds): pairs changed outputs across two traces, diffs their `.drv` builders, inputs, env, and args, separates direct root causes from cascaded downstream rebuilds, and lets you pass an optional `target` substring for full env/arg diffs on a specific derivation.
+
 ## Example
 
 ```bash
@@ -19,6 +22,8 @@ dyndrv trace .#my-pkg --json > before.json
 # edit a source file
 dyndrv trace .#my-pkg --json > after.json
 dyndrv diff before.json after.json
+dyndrv why before.json after.json
+dyndrv why before.json after.json my-crate
 ```
 
 ## Setup
