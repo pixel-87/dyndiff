@@ -443,8 +443,15 @@ def verify_graphs(a: Graph, b: Graph) -> list[Issue]:
     return issues
 
 
+def canonical_path(path: str) -> str:
+    """Resolve symlinks (e.g. ./result) and strip trailing slashes."""
+    if os.path.exists(path) or os.path.islink(path):
+        return os.path.realpath(path)
+    return path.rstrip("/") or path
+
+
 def short(path: str) -> str:
-    name = path.rsplit("/", 1)[-1]
+    name = path.rstrip("/").rsplit("/", 1)[-1]
     if len(name) > 64:
         return name[:32] + "…" + name[-24:]
     return name
@@ -776,6 +783,7 @@ def graph(
     ),
 ):
     """Walk the deriver spine from a result to the eval-made top."""
+    result = canonical_path(result)
     nix = NixStore()
     try:
         if full:
@@ -807,6 +815,7 @@ def summary(
     as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
 ):
     """One-line receipt: N drvs, M dynamic edges, K built locally, S substituted."""
+    result = canonical_path(result)
     nix = NixStore()
     try:
         g = build_graph(nix, result)
@@ -836,6 +845,8 @@ def diff(
     ),
 ):
     """What re-ran between two builds, as a receipt."""
+    a = canonical_path(a)
+    b = canonical_path(b)
     nix = NixStore()
     try:
         ga = build_graph(nix, a)
@@ -861,6 +872,8 @@ def verify(
     """Did two builds of the same input discover the same graph?
 
     PASS is exit 0; FAIL lists the mismatches and exits 1, for CI."""
+    a = canonical_path(a)
+    b = canonical_path(b)
     nix = NixStore()
     try:
         ga = build_graph(nix, a)
