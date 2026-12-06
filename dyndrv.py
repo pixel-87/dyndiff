@@ -742,17 +742,39 @@ def render_trace_receipt(r: TraceReceipt) -> str:
     )
 
 
+def trace_empty_warning(
+    installable: str, entries: list[dict[str, str]]
+) -> str | None:
+    """Warn when build-trace returns no entries (bare store path or static IA build)."""
+    if entries:
+        return None
+    if installable.startswith("/nix/store/") and "^" not in installable:
+        return (
+            f"no build-trace entries for {short(installable)} — bare store "
+            "paths resolve as opaquePath; pass an installable (e.g. .#pkg) "
+            "or use `dyndrv summary <path>`."
+        )
+    return (
+        f"no build-trace entries for {installable} — static/input-addressed "
+        "builds do not populate Nix's build-trace table; try "
+        "`dyndrv summary <result>` instead."
+    )
+
+
 def trace_to_json(
     installable: str,
     result: str | None,
     entries: list[dict[str, str]],
     r: TraceReceipt,
+    warning: str | None = None,
 ) -> dict[str, object]:
     out: dict[str, object] = {"installable": installable}
     if result is not None:
         out["result"] = result
     out["entries"] = entries
     out["receipt"] = vars(r)
+    if warning:
+        out["warning"] = warning
     return out
 
 
@@ -950,10 +972,18 @@ def trace(
         result = None if no_build else nix.build_installable(installable)
         entries = nix.trace_closure(installable)
         r = trace_receipt(nix, entries)
+        warn = trace_empty_warning(installable, entries)
         if as_json:
-            typer.echo(json.dumps(trace_to_json(installable, result, entries, r), indent=2))
+            typer.echo(
+                json.dumps(
+                    trace_to_json(installable, result, entries, r, warn),
+                    indent=2,
+                )
+            )
         else:
             typer.echo(render_trace_receipt(r))
+            if warn:
+                typer.secho(f"warning: {warn}", fg=typer.colors.YELLOW, err=True)
     except DyndrvError as err:
         typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
