@@ -22,6 +22,7 @@ class DyndrvError(Exception):
 
 class _InputsJSON(TypedDict):
     drvs: dict[str, object]
+    srcs: list[str]
 
 
 class _DrvJSON(TypedDict):
@@ -60,7 +61,7 @@ class NixStore:
         return proc.stdout
 
     def drv_info(self, drvs: list[str]) -> dict[str, dict[str, list[str]]]:
-        """Batched `nix derivation show`: drv -> {inputs, outputs}."""
+        """Batched `nix derivation show`: drv -> {inputs, srcs, outputs}."""
         info: dict[str, dict[str, list[str]]] = {}
         for chunk in batched(drvs, 100):
             raw = cast(
@@ -69,6 +70,9 @@ class NixStore:
             for key, d in raw["derivations"].items():
                 info["/nix/store/" + key] = {
                     "inputs": ["/nix/store/" + k for k in d["inputs"]["drvs"]],
+                    "srcs": [
+                        "/nix/store/" + s for s in d["inputs"].get("srcs", [])
+                    ],
                     "outputs": [
                         "/nix/store/" + o["path"]
                         for o in d["outputs"].values()
@@ -214,6 +218,7 @@ class Graph:
     spine: list[Node]
     paper: set[str]
     kinds: dict[str, str]
+    top_srcs: int = 0
 
 
 def build_graph(nix: NixStore, result: str) -> Graph:
@@ -269,7 +274,43 @@ def build_graph(nix: NixStore, result: str) -> Graph:
         if drv in paper:
             continue
         kinds[drv] = "drv-out" if drv in produced_by else "instantiate"
-    return Graph(spine=spine_nodes, paper=paper, kinds=kinds)
+    top_srcs = len(closure.get(top, {}).get("srcs", []))
+    return Graph(spine=spine_nodes, paper=paper, kinds=kinds, top_srcs=top_srcs)
+
+
+def _format_blind_spot_warning(top: str, srcs: int) -> str:
+    return (
+        f"{short(top)} has no inputDrvs ({plural(srcs, 'inputSrc')}) "
+        "and no deriver — this looks like a resolved CA, builder-rpc, "
+        "or unlinked dynamic derivation whose upstream graph is "
+        "invisible to store walking. For builder-rpc builds, try "
+        "`dyndrv trace <installable>`."
+    )
+
+
+def blind_spot_warning(g: Graph) -> str | None:
+    """Detect when a walk saw only a single derivation with no inputDrvs
+    and non-empty inputSrcs — the signature of a resolved CA, builder-rpc,
+    or unlinked CA-produced derivation whose graph is invisible to store
+    walking."""
+    if len(g.paper) == 1 and not g.kinds and g.top_srcs > 0:
+        return _format_blind_spot_warning(g.spine[0].path, g.top_srcs)
+    return None
+
+
+def spine_blind_spot_warning(nix: NixStore, nodes: list[Node]) -> str | None:
+    """Check whether a bare 2-node spine (eval top -> out) hides a
+    resolved CA, builder-rpc, or unlinked dynamic derivation."""
+    if len(nodes) != 2 or not nodes[0].path.endswith(".drv"):
+        return None
+    top = nodes[0].path
+    info = nix.drv_info([top]).get(top, {})
+    if info.get("inputs"):
+        return None
+    srcs = len(info.get("srcs", []))
+    if srcs == 0:
+        return None
+    return _format_blind_spot_warning(top, srcs)
 
 
 def discovered(g: Graph) -> dict[str, str]:
@@ -449,17 +490,30 @@ def node_json(n: Node) -> dict[str, object]:
     return {"path": n.path, "deriver": n.deriver, "drv_out": is_drv_out(n)}
 
 
-def to_json(result: str, nodes: list[Node]) -> dict[str, object]:
-    return {"result": result, "nodes": [node_json(n) for n in nodes]}
+def to_json(
+    result: str, nodes: list[Node], warning: str | None = None
+) -> dict[str, object]:
+    out: dict[str, object] = {
+        "result": result,
+        "nodes": [node_json(n) for n in nodes],
+    }
+    if warning:
+        out["warning"] = warning
+    return out
 
 
-def graph_to_json(result: str, g: Graph) -> dict[str, object]:
-    return {
+def graph_to_json(
+    result: str, g: Graph, warning: str | None = None
+) -> dict[str, object]:
+    out: dict[str, object] = {
         "result": result,
         "spine": [node_json(n) for n in g.spine],
         "discovered": discovered(g),
         "paper": sorted(g.paper),
     }
+    if warning:
+        out["warning"] = warning
+    return out
 
 
 def render_receipt(r: Receipt) -> str:
@@ -473,8 +527,13 @@ def render_receipt(r: Receipt) -> str:
     )
 
 
-def receipt_to_json(result: str, r: Receipt) -> dict[str, object]:
-    return {"result": result, **vars(r)}
+def receipt_to_json(
+    result: str, r: Receipt, warning: str | None = None
+) -> dict[str, object]:
+    out: dict[str, object] = {"result": result, **vars(r)}
+    if warning:
+        out["warning"] = warning
+    return out
 
 
 LIST_CAP = 20
@@ -675,16 +734,22 @@ def graph(
     try:
         if full:
             g = build_graph(nix, result)
+            warn = blind_spot_warning(g)
             if as_json:
-                typer.echo(json.dumps(graph_to_json(result, g), indent=2))
+                typer.echo(json.dumps(graph_to_json(result, g, warn), indent=2))
             else:
                 typer.echo(render_full(g))
+                if warn:
+                    typer.secho(f"warning: {warn}", fg=typer.colors.YELLOW, err=True)
         else:
             nodes = spine(nix, result)
+            warn = spine_blind_spot_warning(nix, nodes)
             if as_json:
-                typer.echo(json.dumps(to_json(result, nodes), indent=2))
+                typer.echo(json.dumps(to_json(result, nodes, warn), indent=2))
             else:
                 typer.echo(render(nodes))
+                if warn:
+                    typer.secho(f"warning: {warn}", fg=typer.colors.YELLOW, err=True)
     except DyndrvError as err:
         typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
@@ -698,11 +763,15 @@ def summary(
     """One-line receipt: N drvs, M dynamic edges, K built locally, S substituted."""
     nix = NixStore()
     try:
-        r = summarize(nix, result)
+        g = build_graph(nix, result)
+        r = receipt(nix, g)
+        warn = blind_spot_warning(g)
         if as_json:
-            typer.echo(json.dumps(receipt_to_json(result, r), indent=2))
+            typer.echo(json.dumps(receipt_to_json(result, r, warn), indent=2))
         else:
             typer.echo(render_receipt(r))
+            if warn:
+                typer.secho(f"warning: {warn}", fg=typer.colors.YELLOW, err=True)
     except DyndrvError as err:
         typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
