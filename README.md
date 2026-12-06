@@ -1,40 +1,93 @@
 # dyndrv
 
-Build-trace receipts and incremental diffs for dynamic & content-addressed Nix builds.
+`nix-diff` for Nix dynamic derivations.
 
-Dynamic builds (`nixgg`, `dyn-drvs`, `cargo-dyndrv`, `nix-ninja`) submit fine-grained derivations mid-build and record their realized graph in Nix's build-trace table (`nix store build-trace info`). `dyndrv` reads that table to give you fast receipts of what ran and what carried over across builds.
+With dynamic & content-addressed builds (`nixgg`, `dyn-drvs`, `cargo-dyndrv`, `nix-ninja`), the real build graph is submitted mid-build and doesn't exist at eval time — so `nix-diff`, `nix-tree`, and `nix why-depends` can't tell you what actually rebuilt or why a cache miss happened.
+
+`dyndrv` reads Nix's build-trace table (`nix store build-trace info`) to give you:
+1. **What ran** (`dyndrv trace`) — total derivations, outputs, and built-locally vs substituted counts.
+2. **What rebuilt vs hit cache** (`dyndrv diff`) — carried-over outputs vs added/removed outputs across two builds.
+3. **Why it rebuilt** (`dyndrv why`) — pairs changed outputs across two traces, diffs their `.drv`s (`builder`, `inputs`, `env`, `args`), rolls up top root causes, and separates direct changes from cascaded downstream rebuilds.
+
+## Quickstart
+
+```bash
+# 1. Capture a build trace before your change
+dyndrv trace .#my-pkg --json > before.json
+
+# 2. Edit code / toolchain / flags and capture again
+dyndrv trace .#my-pkg --json > after.json
+
+# 3. See what rebuilt vs carried over
+dyndrv diff before.json after.json
+
+# 4. See why it rebuilt (top root causes + per-drv summary)
+dyndrv why before.json after.json
+
+# 5. Drill into one derivation for full env & arg diffs
+dyndrv why before.json after.json addr2line
+```
+
+## Example output
+
+### `dyndrv diff` (one-line C edit on OpenSSL via `nixgg`)
+
+```text
+A: 2233 drvs → 2234 outputs — 2233 built locally, 0 substituted
+B: 2233 drvs → 2234 outputs — 2233 built locally, 0 substituted
+
+16 added outputs, 16 removed outputs, 2218 carried over
+```
+
+### `dyndrv why` (debugging a 163-crate cache bust in `cargo-dyndrv`)
+
+```text
+163 paired changed drvs
+
+top root causes (non-cascaded):
+  inputSrc: + rustc-wrapper-1.97.1  (161 drvs)
+  inputSrc: - rustc-wrapper-1.98.1  (161 drvs)
+  inputSrc: gcc-wrapper-15.3.0 (z4c6k0mr… → l5qkpzsr…)  (161 drvs)
+  env PATH  (160 drvs)
+  env RUSTC  (160 drvs)
+  builder: rustc-wrapper-1.98.1/bin/rustc → rustc-wrapper-1.97.1/bin/rustc  (138 drvs)
+```
+
+Filtering to a single crate (`dyndrv why before.json after.json addr2line`):
+
+```text
+  addr2line-0.25.1:
+    builder: rustc-wrapper-1.98.1/bin/rustc → rustc-wrapper-1.97.1/bin/rustc
+    inputSrc: gcc-wrapper-15.3.0 (z4c6k0mr… → l5qkpzsr…)
+    inputSrc (cascaded): gimli-0.32.3 (zfrr06ir… → zvl7g3mw…)
+    inputSrc: + rustc-wrapper-1.97.1
+    inputSrc: - rustc-wrapper-1.98.1
+    env PATH: vy0xilif…-rustc-wrapper-1.98.1/bin → gf0kxr00…-rustc-wrapper-1.97.1/bin
+    env RUSTC: vy0xilif…-rustc-wrapper-1.98.1/bin/rustc → gf0kxr00…-rustc-wrapper-1.97.1/bin/rustc
+    arg: metadata=08a89de26789ab48 → metadata=97d50d8982f3c8a5
+    arg: dependency=zfrr06ir…-gimli-0.32.3 → dependency=zvl7g3mw…-gimli-0.32.3
+```
 
 ## Commands
 
 - **`dyndrv trace <installable> [--json] [--no-build]`**  
-  Builds the installable (streaming Nix stderr live; or skips building with `--no-build`), reads its build-trace closure, and prints a receipt of `drvs → outputs` (built locally vs substituted). Save `--json` output to diff two builds later.
+  Builds the installable (streaming Nix stderr live; or skips building with `--no-build`), queries `nix store build-trace info`, and prints a receipt (`drvs → outputs`, built locally vs substituted).
 
 - **`dyndrv diff <A.json> <B.json> [--json] [--all] [--limit N]`**  
-  Compares two saved `dyndrv trace --json` closures by output identity, reporting carried-over outputs (cache hits) vs added and removed outputs.
+  Compares two saved `dyndrv trace --json` files by output identity, listing carried-over cache hits and added/removed outputs.
 
 - **`dyndrv why <A.json> <B.json> [target] [--json] [--all] [--limit N]`**  
-  Explains *why* derivations rebuilt (`nix-diff` for dynamic builds): pairs changed outputs across two traces, diffs their `.drv` builders, inputs, env, and args, separates direct root causes from cascaded downstream rebuilds, and lets you pass an optional `target` substring for full env/arg diffs on a specific derivation.
+  Explains why derivations changed between two saved traces: rolls up top non-cascaded root causes, flags non-deterministic rebuilds (same `.drv`, different CA output), handles GC'd `.drv`s gracefully, and prints full env/arg diffs when filtered by `target`.
 
-## Example
+## Requirements & Setup
 
-```bash
-dyndrv trace .#my-pkg --json > before.json
-# edit a source file
-dyndrv trace .#my-pkg --json > after.json
-dyndrv diff before.json after.json
-dyndrv why before.json after.json
-dyndrv why before.json after.json my-crate
-```
-
-## Setup
-
-Requires CppNix 2.36+ with `ca-derivations`, `dynamic-derivations`, `flakes`, and `nix-command` enabled.
+Requires **CppNix 2.36+** with `ca-derivations`, `dynamic-derivations`, `flakes`, and `nix-command` enabled.
 
 ```bash
-# Enter dev shell (python3 + typer, pytest, just)
+# Run via flake
+nix run . -- --help
+
+# Or enter dev shell (python3 + typer, pytest, just)
 nix develop
-
-# Run directly or via justfile
-python3 dyndrv.py --help
-just --list
+just test
 ```
