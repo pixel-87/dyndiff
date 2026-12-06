@@ -2,3 +2,8 @@ __pycache__/
 .direnv/
 .pytest_cache/
 result
+HANDOFF.md
+ROADMAP.md
+examples/
+tests/*
+!tests/test_smoke.py
