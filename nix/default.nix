@@ -3,7 +3,7 @@
   python3Packages,
 }:
 python3Packages.buildPythonApplication {
-  pname = "dyndrv";
+  pname = "dyndiff";
   version = "0.0.1";
 
   src = lib.cleanSource ../.;
@@ -13,12 +13,12 @@ python3Packages.buildPythonApplication {
   dependencies = [ python3Packages.typer ];
   nativeCheckInputs = [ python3Packages.pytestCheckHook ];
 
-  pythonImportsCheck = [ "dyndrv" ];
+  pythonImportsCheck = [ "dyndiff" ];
 
   meta = {
-    description = "Post-hoc introspection for dynamic-derivation build graphs";
-    homepage = "https://github.com/pixel/dyndrv";
+    description = "nix-diff for Nix dynamic derivations";
+    homepage = "https://github.com/pixel/dyndiff";
     license = lib.licenses.mit;
-    mainProgram = "dyndrv";
+    mainProgram = "dyndiff";
   };
 }

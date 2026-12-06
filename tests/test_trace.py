@@ -1,4 +1,4 @@
-"""Unit tests for `dyndrv trace` and `dyndrv diff`."""
+"""Unit tests for `dyndiff trace` and `dyndiff diff`."""
 
 import os
 import subprocess
@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import dyndrv  # noqa: E402
+import dyndiff  # noqa: E402
 
 
 class FakeLogNix:
@@ -27,38 +27,38 @@ class TraceTests(unittest.TestCase):
             {"drv": "/nix/store/a-foo.drv", "out": "/nix/store/2-foo-dev"},
             {"drv": "/nix/store/b-bar.drv", "out": "/nix/store/3-bar"},
         ]
-        r = dyndrv.trace_receipt(FakeLogNix({"/nix/store/a-foo.drv"}), entries)
+        r = dyndiff.trace_receipt(FakeLogNix({"/nix/store/a-foo.drv"}), entries)
         self.assertEqual((r.drvs, r.outputs, r.built, r.substituted), (2, 3, 1, 1))
 
     def test_trace_to_json_with_and_without_result(self):
         entries = [{"drv": "/nix/store/a-foo.drv", "out": "/nix/store/1-foo"}]
-        r = dyndrv.TraceReceipt(drvs=1, outputs=1, built=1, substituted=0)
+        r = dyndiff.TraceReceipt(drvs=1, outputs=1, built=1, substituted=0)
 
-        with_res = dyndrv.trace_to_json(".#foo", "/nix/store/1-foo", entries, r)
+        with_res = dyndiff.trace_to_json(".#foo", "/nix/store/1-foo", entries, r)
         self.assertEqual(with_res["result"], "/nix/store/1-foo")
 
-        without_res = dyndrv.trace_to_json(".#foo", None, entries, r)
+        without_res = dyndiff.trace_to_json(".#foo", None, entries, r)
         self.assertNotIn("result", without_res)
         self.assertEqual(without_res["installable"], ".#foo")
         self.assertNotIn("warning", without_res)
 
-        with_warn = dyndrv.trace_to_json(".#foo", None, [], r, "empty")
+        with_warn = dyndiff.trace_to_json(".#foo", None, [], r, "empty")
         self.assertEqual(with_warn["warning"], "empty")
 
     def test_trace_empty_warning_distinguishes_store_path_and_static_installable(self):
         self.assertIsNone(
-            dyndrv.trace_empty_warning(
+            dyndiff.trace_empty_warning(
                 ".#foo", [{"drv": "/nix/store/a.drv", "out": "/nix/store/a"}]
             )
         )
-        store_warn = dyndrv.trace_empty_warning(
+        store_warn = dyndiff.trace_empty_warning(
             "/nix/store/an1nc69z933fp9x0160y3mkklvjvfq07-tree-2.3.2", []
         )
         self.assertIsNotNone(store_warn)
         assert store_warn is not None
         self.assertIn("opaquePath", store_warn)
 
-        static_warn = dyndrv.trace_empty_warning(".#dyndrv", [])
+        static_warn = dyndiff.trace_empty_warning(".#dyndiff", [])
         self.assertIsNotNone(static_warn)
         assert static_warn is not None
         self.assertIn("input-addressed", static_warn)
@@ -71,7 +71,7 @@ class TraceTests(unittest.TestCase):
             stderr=None,
         )
         with patch("subprocess.run", return_value=fake) as mock_run:
-            out = dyndrv.NixStore().build_installable(".#foo")
+            out = dyndiff.NixStore().build_installable(".#foo")
         self.assertEqual(out, "/nix/store/1-foo")
         kwargs = mock_run.call_args.kwargs
         self.assertEqual(kwargs.get("stdout"), subprocess.PIPE)
@@ -83,8 +83,8 @@ class TraceTests(unittest.TestCase):
             args=["nix", "build"], returncode=1, stdout="", stderr=None
         )
         with patch("subprocess.run", return_value=fake):
-            with self.assertRaises(dyndrv.DyndrvError):
-                dyndrv.NixStore().build_installable(".#broken")
+            with self.assertRaises(dyndiff.DyndiffError):
+                dyndiff.NixStore().build_installable(".#broken")
 
     def test_build_log_honors_nix_remote_with_extra_query_params(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -95,18 +95,18 @@ class TraceTests(unittest.TestCase):
                 os.environ, {"NIX_REMOTE": f"local?root={tmp}&read-only=1"}
             ):
                 self.assertTrue(
-                    dyndrv.NixStore().build_log("/nix/store/abcdef-foo.drv")
+                    dyndiff.NixStore().build_log("/nix/store/abcdef-foo.drv")
                 )
                 self.assertFalse(
-                    dyndrv.NixStore().build_log("/nix/store/zzzzzz-bar.drv")
+                    dyndiff.NixStore().build_log("/nix/store/zzzzzz-bar.drv")
                 )
 
 
 class TraceDiffTests(unittest.TestCase):
     def _sample(self, n=25):
-        ca = dyndrv.TraceCounts(drvs=1, outputs=1)
-        cb = dyndrv.TraceCounts(drvs=n, outputs=n)
-        d = dyndrv.TraceDiff(
+        ca = dyndiff.TraceCounts(drvs=1, outputs=1)
+        cb = dyndiff.TraceCounts(drvs=n, outputs=n)
+        d = dyndiff.TraceDiff(
             carried=1,
             added={
                 f"/nix/store/{i:032d}-out{i}": f"/nix/store/{i:032d}-out{i}.drv"
@@ -125,27 +125,27 @@ class TraceDiffTests(unittest.TestCase):
             {"drv": "/nix/store/a-same.drv", "out": "/nix/store/1-same"},
             {"drv": "/nix/store/b-new.drv", "out": "/nix/store/3-new"},
         ]
-        d = dyndrv.diff_traces(a, b)
+        d = dyndiff.diff_traces(a, b)
         self.assertEqual(d.carried, 1)
         self.assertEqual(d.added, {"/nix/store/3-new": "/nix/store/b-new.drv"})
         self.assertEqual(d.removed, {"/nix/store/2-old": "/nix/store/a-old.drv"})
 
     def test_render_trace_diff_respects_limit_and_all(self):
         ra, rb, d = self._sample(25)
-        capped = dyndrv.render_trace_diff(ra, rb, d)
+        capped = dyndiff.render_trace_diff(ra, rb, d)
         self.assertIn("… and 5 more", capped)
         self.assertNotIn("mores", capped)
 
-        custom = dyndrv.render_trace_diff(ra, rb, d, limit=3)
+        custom = dyndiff.render_trace_diff(ra, rb, d, limit=3)
         self.assertIn("… and 22 more", custom)
 
-        uncapped = dyndrv.render_trace_diff(ra, rb, d, limit=None)
+        uncapped = dyndiff.render_trace_diff(ra, rb, d, limit=None)
         self.assertNotIn("… and", uncapped)
         self.assertIn("out24", uncapped)
 
     def test_trace_diff_to_json_shape(self):
         ra, rb, d = self._sample(2)
-        j = dyndrv.trace_diff_to_json(ra, rb, d)
+        j = dyndiff.trace_diff_to_json(ra, rb, d)
         self.assertEqual(j["carried"], 1)
         self.assertEqual(len(j["added"]), 2)
         self.assertEqual(j["removed"], [])
@@ -153,7 +153,7 @@ class TraceDiffTests(unittest.TestCase):
         self.assertIn("drv", j["added"][0])
 
     def test_short_strips_trailing_slash(self):
-        self.assertEqual(dyndrv.short("/nix/store/abc-foo/"), "abc-foo")
+        self.assertEqual(dyndiff.short("/nix/store/abc-foo/"), "abc-foo")
 
 
 class WhyTests(unittest.TestCase):
@@ -202,7 +202,7 @@ class WhyTests(unittest.TestCase):
         entries_a = [{"drv": obj_da, "out": obj_a}, {"drv": app_da, "out": app_a}]
         entries_b = [{"drv": obj_db, "out": obj_b}, {"drv": app_db, "out": app_b}]
 
-        report = dyndrv.analyze_why(nix, entries_a, entries_b)
+        report = dyndiff.analyze_why(nix, entries_a, entries_b)
         by_name = {p.name: p for p in report.pairs}
         self.assertTrue(by_name["mem.o"].has_root_cause)
         self.assertFalse(by_name["mem.o"].cascaded_only)
@@ -212,7 +212,7 @@ class WhyTests(unittest.TestCase):
             [("inputSrc: mem.c (aaaaaaaa… → bbbbbbbb…)", 1)],
         )
 
-        rendered = dyndrv.render_why(report)
+        rendered = dyndiff.render_why(report)
         self.assertIn("1 cascaded-only", rendered)
         self.assertIn("inputSrc (cascaded): mem.o", rendered)
 
@@ -237,7 +237,7 @@ class WhyTests(unittest.TestCase):
                 lib_db: self._drv("/nix/store/dddddddddddddddddddddddddddddddd-rustc-1.97/bin/rustc"),
             }
         )
-        report = dyndrv.analyze_why(
+        report = dyndiff.analyze_why(
             nix,
             [{"drv": wrap_da, "out": wrap_a}, {"drv": lib_da, "out": lib_a}],
             [{"drv": lib_db, "out": lib_b}, {"drv": wrap_db, "out": wrap_b}],
@@ -249,29 +249,29 @@ class WhyTests(unittest.TestCase):
         drv = "/nix/store/11111111111111111111111111111111-flaky.drv"
         out_a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-flaky"
         out_b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-flaky"
-        report = dyndrv.analyze_why(
+        report = dyndiff.analyze_why(
             self.FakeWhyNix({}),
             [{"drv": drv, "out": out_a}],
             [{"drv": drv, "out": out_b}],
         )
         self.assertEqual(len(report.pairs), 1)
         self.assertTrue(report.pairs[0].same_drv)
-        self.assertIn("non-deterministic", dyndrv.render_why(report))
+        self.assertIn("non-deterministic", dyndiff.render_why(report))
 
     def test_missing_drv_and_filter_and_json(self):
         da = "/nix/store/11111111111111111111111111111111-foo.drv"
         db = "/nix/store/22222222222222222222222222222222-foo.drv"
         oa = "/nix/store/11111111111111111111111111111111-foo"
         ob = "/nix/store/22222222222222222222222222222222-foo"
-        report = dyndrv.analyze_why(
+        report = dyndiff.analyze_why(
             self.FakeWhyNix({}),
             [{"drv": da, "out": oa}],
             [{"drv": db, "out": ob}],
             target="foo",
         )
         self.assertTrue(report.pairs[0].missing)
-        self.assertIn("missing from store", dyndrv.render_why(report, detailed=True))
-        j = dyndrv.why_to_json(report)
+        self.assertIn("missing from store", dyndiff.render_why(report, detailed=True))
+        j = dyndiff.why_to_json(report)
         self.assertEqual(len(j["pairs"]), 1)
         self.assertTrue(j["pairs"][0]["missing"])
 

@@ -1,49 +1,49 @@
-# dyndrv
+# dyndiff
 
 `nix-diff` for Nix dynamic derivations.
 
 With dynamic & content-addressed builds (`nixgg`, `dyn-drvs`, `cargo-dyndrv`, `nix-ninja`), the real build graph is submitted mid-build and doesn't exist at eval time — so `nix-diff`, `nix-tree`, and `nix why-depends` can't tell you what actually rebuilt or why a cache miss happened.
 
-`dyndrv` reads Nix's build-trace table (`nix store build-trace info`) to give you:
-1. **What ran** (`dyndrv trace`) — total derivations, outputs, and built-locally vs substituted counts.
-2. **What rebuilt vs hit cache** (`dyndrv diff`) — carried-over outputs vs added/removed outputs across two builds.
-3. **Why it rebuilt** (`dyndrv why`) — pairs changed outputs across two traces, diffs their `.drv`s (`builder`, `inputs`, `env`, `args`), rolls up top root causes, and separates direct changes from cascaded downstream rebuilds.
+`dyndiff` reads Nix's build-trace table (`nix store build-trace info`) to give you:
+1. **What ran** (`dyndiff trace`) — total derivations, outputs, and built-locally vs substituted counts.
+2. **What rebuilt vs hit cache** (`dyndiff diff`) — carried-over outputs vs added/removed outputs across two builds.
+3. **Why it rebuilt** (`dyndiff why`) — pairs changed outputs across two traces, diffs their `.drv`s (`builder`, `inputs`, `env`, `args`), rolls up top root causes, and separates direct changes from cascaded downstream rebuilds.
 
 ## Quickstart
 
 ```bash
 # 1. Capture a build trace before your change
-dyndrv trace .#my-pkg --json > before.json
+dyndiff trace .#my-pkg --json > before.json
 
 # 2. Edit code / toolchain / flags and capture again
-dyndrv trace .#my-pkg --json > after.json
+dyndiff trace .#my-pkg --json > after.json
 
 # 3. See what rebuilt vs carried over
-dyndrv diff before.json after.json
+dyndiff diff before.json after.json
 
 # 4. See why it rebuilt (top root causes + per-drv summary)
-dyndrv why before.json after.json
+dyndiff why before.json after.json
 
 # 5. Drill into one derivation for full env & arg diffs
-dyndrv why before.json after.json addr2line
+dyndiff why before.json after.json addr2line
 ```
 
 ## Example output
 
-### `dyndrv diff` (one-line C edit on OpenSSL via `nixgg`)
+### `dyndiff diff` (one-line C edit on OpenSSL via `nixgg`)
 
 ```text
-$ dyndrv diff openssl-before.json openssl-after.json
+$ dyndiff diff openssl-before.json openssl-after.json
 A: 2233 drvs → 2234 outputs
 B: 2233 drvs → 2234 outputs
 
 16 added outputs, 16 removed outputs, 2218 carried over
 ```
 
-### `dyndrv why` (debugging a 163-crate cache bust in `cargo-dyndrv`)
+### `dyndiff why` (debugging a 163-crate cache bust in `cargo-dyndrv`)
 
 ```text
-$ dyndrv why before.json after.json
+$ dyndiff why before.json after.json
 163 paired changed drvs
 
 top root causes (non-cascaded):
@@ -58,7 +58,7 @@ top root causes (non-cascaded):
 Filtering to a single crate:
 
 ```text
-$ dyndrv why before.json after.json addr2line
+$ dyndiff why before.json after.json addr2line
 1 paired changed drv
 
 changed derivations:
@@ -76,13 +76,13 @@ changed derivations:
 
 ## Commands
 
-- **`dyndrv trace <installable> [--json] [--no-build]`**  
+- **`dyndiff trace <installable> [--json] [--no-build]`**  
   Builds the installable (streaming Nix stderr live; or skips building with `--no-build`), queries `nix store build-trace info`, and prints a receipt (`drvs → outputs`, built locally vs substituted).
 
-- **`dyndrv diff <A.json> <B.json> [--json] [--all] [--limit N]`**  
-  Compares two saved `dyndrv trace --json` files by output identity, listing carried-over cache hits and added/removed outputs.
+- **`dyndiff diff <A.json> <B.json> [--json] [--all] [--limit N]`**  
+  Compares two saved `dyndiff trace --json` files by output identity, listing carried-over cache hits and added/removed outputs.
 
-- **`dyndrv why <A.json> <B.json> [target] [--json] [--all] [--limit N]`**  
+- **`dyndiff why <A.json> <B.json> [target] [--json] [--all] [--limit N]`**  
   Explains why derivations changed between two saved traces: rolls up top non-cascaded root causes, flags non-deterministic rebuilds (same `.drv`, different CA output), handles GC'd `.drv`s gracefully, and prints full env/arg diffs when filtered by `target`.
 
 ## Requirements & Setup

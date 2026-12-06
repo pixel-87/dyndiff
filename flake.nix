@@ -1,5 +1,5 @@
 {
-  description = "dyndrv — post-hoc introspection for dynamic-derivation build graphs";
+  description = "dyndiff — nix-diff for Nix dynamic derivations";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/0dc498bfe49baeb18b0f9891e800b53bb2603193";
 
@@ -14,8 +14,8 @@
     in
     {
       packages = forAllSystems (pkgs: rec {
-        dyndrv = pkgs.callPackage ./nix/default.nix { };
-        default = dyndrv;
+        dyndiff = pkgs.callPackage ./nix/default.nix { };
+        default = dyndiff;
       });
 
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dyndrv — build-trace receipts and incremental diffs for dynamic Nix builds."""
+"""dyndiff — nix-diff for Nix dynamic derivations."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 import typer
 
 
-class DyndrvError(Exception):
+class DyndiffError(Exception):
     """Not a RuntimeError: typer.Exit subclasses RuntimeError."""
 
 
@@ -26,7 +26,7 @@ class NixStore:
         cmd: list[str] = ["nix", *args]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
-            raise DyndrvError(f"{' '.join(cmd)} failed:\n{proc.stderr.strip()}")
+            raise DyndiffError(f"{' '.join(cmd)} failed:\n{proc.stderr.strip()}")
         return proc.stdout
 
     def trace_closure(self, installable: str) -> list[dict[str, str]]:
@@ -54,10 +54,10 @@ class NixStore:
         cmd = ["nix", "build", installable, "--no-link", "--print-out-paths"]
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, check=False)
         if proc.returncode != 0:
-            raise DyndrvError(f"{' '.join(cmd)} failed (exit {proc.returncode})")
+            raise DyndiffError(f"{' '.join(cmd)} failed (exit {proc.returncode})")
         lines = proc.stdout.strip().splitlines()
         if not lines:
-            raise DyndrvError(f"{' '.join(cmd)}: no output path")
+            raise DyndiffError(f"{' '.join(cmd)}: no output path")
         return lines[-1]
 
     def _store_root(self) -> str:
@@ -79,7 +79,7 @@ class NixStore:
                 dict[str, Any],
                 json.loads(self._run_nix("derivation", "show", *chunk)),
             )
-        except DyndrvError as err:
+        except DyndiffError as err:
             if "is not valid" not in str(err):
                 raise
             if len(chunk) == 1:
@@ -847,15 +847,15 @@ def trace(
             typer.echo(render_trace_receipt(r))
             if warn:
                 typer.secho(f"warning: {warn}", fg=typer.colors.YELLOW, err=True)
-    except DyndrvError as err:
+    except DyndiffError as err:
         typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
 
 
 @app.command()
 def diff(
-    a: str = typer.Argument(help="--json output of an earlier `dyndrv trace`"),
-    b: str = typer.Argument(help="--json output of a later `dyndrv trace`"),
+    a: str = typer.Argument(help="--json output of an earlier `dyndiff trace`"),
+    b: str = typer.Argument(help="--json output of a later `dyndiff trace`"),
     as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
     show_all: bool = typer.Option(
         False, "--all", help="list all added/removed outputs without truncation"
@@ -886,8 +886,8 @@ def diff(
 
 @app.command()
 def why(
-    a: str = typer.Argument(help="--json output of an earlier `dyndrv trace`"),
-    b: str = typer.Argument(help="--json output of a later `dyndrv trace`"),
+    a: str = typer.Argument(help="--json output of an earlier `dyndiff trace`"),
+    b: str = typer.Argument(help="--json output of a later `dyndiff trace`"),
     target: str | None = typer.Argument(
         None, help="optional substring filter on output/drv name for detailed diffs"
     ),
@@ -899,7 +899,7 @@ def why(
         10, "--limit", help="max changed derivations to list when no filter is given"
     ),
 ):
-    """Explain why derivations rebuilt between two saved `dyndrv trace --json`
+    """Explain why derivations rebuilt between two saved `dyndiff trace --json`
     files by pairing changed outputs and diffing their .drvs (`nix-diff` for
     dynamic builds)."""
     nix = NixStore()
@@ -921,7 +921,7 @@ def why(
     except (OSError, json.JSONDecodeError, KeyError) as err:
         typer.secho(f"error: not a trace file: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
-    except DyndrvError as err:
+    except DyndiffError as err:
         typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
 

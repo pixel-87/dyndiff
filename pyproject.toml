@@ -3,9 +3,9 @@ requires = ["flit-core"]
 build-backend = "flit_core.buildapi"
 
 [project]
-name = "dyndrv"
+name = "dyndiff"
 version = "0.0.1"
-description = "Post-hoc introspection for dynamic-derivation build graphs"
+description = "nix-diff for Nix dynamic derivations"
 requires-python = ">=3.10"
 dependencies = ["typer"]
 
@@ -16,6 +16,5 @@ dev = ["pytest"]
 testpaths = ["tests"]
 pythonpath = ["."]
 
-
 [project.scripts]
-dyndrv = "dyndrv:main"
+dyndiff = "dyndiff:main"
