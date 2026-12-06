@@ -5,5 +5,3 @@ result
 HANDOFF.md
 ROADMAP.md
 examples/
-tests/*
-!tests/test_smoke.py

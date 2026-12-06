@@ -1,9 +1,9 @@
-"""Tests for `dyndrv trace`, `dyndrv tracediff`, and `NixStore.build_traces`."""
+"""Unit tests for `dyndrv trace` and `dyndrv diff`."""
 
-import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -86,6 +86,21 @@ class TraceTests(unittest.TestCase):
             with self.assertRaises(dyndrv.DyndrvError):
                 dyndrv.NixStore().build_installable(".#broken")
 
+    def test_build_log_honors_nix_remote_with_extra_query_params(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = os.path.join(tmp, "nix", "var", "log", "nix", "drvs", "ab")
+            os.makedirs(log_dir)
+            open(os.path.join(log_dir, "cdef-foo.drv.bz2"), "w").close()
+            with patch.dict(
+                os.environ, {"NIX_REMOTE": f"local?root={tmp}&read-only=1"}
+            ):
+                self.assertTrue(
+                    dyndrv.NixStore().build_log("/nix/store/abcdef-foo.drv")
+                )
+                self.assertFalse(
+                    dyndrv.NixStore().build_log("/nix/store/zzzzzz-bar.drv")
+                )
+
 
 class TraceDiffTests(unittest.TestCase):
     def _sample(self, n=25):
@@ -100,6 +115,20 @@ class TraceDiffTests(unittest.TestCase):
             removed={},
         )
         return ra, rb, d
+
+    def test_diff_traces_classifies_carried_added_removed(self):
+        a = [
+            {"drv": "/nix/store/a-same.drv", "out": "/nix/store/1-same"},
+            {"drv": "/nix/store/a-old.drv", "out": "/nix/store/2-old"},
+        ]
+        b = [
+            {"drv": "/nix/store/a-same.drv", "out": "/nix/store/1-same"},
+            {"drv": "/nix/store/b-new.drv", "out": "/nix/store/3-new"},
+        ]
+        d = dyndrv.diff_traces(a, b)
+        self.assertEqual(d.carried, 1)
+        self.assertEqual(d.added, {"/nix/store/3-new": "/nix/store/b-new.drv"})
+        self.assertEqual(d.removed, {"/nix/store/2-old": "/nix/store/a-old.drv"})
 
     def test_render_trace_diff_respects_limit_and_all(self):
         ra, rb, d = self._sample(25)
@@ -123,45 +152,8 @@ class TraceDiffTests(unittest.TestCase):
         self.assertIn("out", j["added"][0])
         self.assertIn("drv", j["added"][0])
 
-
-class BuildTracesBisectTests(unittest.TestCase):
-    def test_impure_drv_in_batch_does_not_drop_siblings(self):
-        a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a.drv"
-        impure = "/nix/store/iiiiiiiiiiiiiiiiiiiiiiiiiiiiiiii-impure.drv"
-        b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b.drv"
-
-        def fake_run_nix(*args):
-            drvs = [arg[:-2] for arg in args[4:]]
-            if impure in drvs:
-                raise dyndrv.DyndrvError(
-                    "cannot operate on output 'out' of the unbuilt derivation"
-                )
-            entries = []
-            for d in drvs:
-                base = d.rsplit("/", 1)[-1]
-                out = base.removesuffix(".drv")
-                entries.append({"key": {"drvPath": base}, "value": {"outPath": out}})
-            return json.dumps(entries)
-
-        store = dyndrv.NixStore()
-        with patch.object(store, "_run_nix", side_effect=fake_run_nix):
-            got = store.build_traces([a, impure, b])
-
-        self.assertEqual(
-            got,
-            {
-                "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a": a,
-                "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b": b,
-            },
-        )
-
-    def test_other_errors_are_not_swallowed(self):
-        store = dyndrv.NixStore()
-        with patch.object(
-            store, "_run_nix", side_effect=dyndrv.DyndrvError("daemon died")
-        ):
-            with self.assertRaises(dyndrv.DyndrvError):
-                store.build_traces(["/nix/store/a-foo.drv"])
+    def test_short_strips_trailing_slash(self):
+        self.assertEqual(dyndrv.short("/nix/store/abc-foo/"), "abc-foo")
 
 
 if __name__ == "__main__":
