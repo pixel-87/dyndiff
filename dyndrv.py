@@ -81,30 +81,44 @@ class NixStore:
                 }
         return info
 
+    def _query_trace_chunk(
+        self, chunk: list[str], producers: dict[str, str]
+    ) -> None:
+        try:
+            raw = json.loads(
+                self._run_nix(
+                    "store",
+                    "build-trace",
+                    "info",
+                    "--json",
+                    *[f"{d}^*" for d in chunk],
+                )
+            )
+        except DyndrvError as err:
+            if "unbuilt derivation" not in str(err):
+                raise
+            if len(chunk) == 1:
+                return
+            mid = len(chunk) // 2
+            self._query_trace_chunk(chunk[:mid], producers)
+            self._query_trace_chunk(chunk[mid:], producers)
+            return
+        for item in raw:
+            key = cast(dict, item.get("key"))
+            if key:
+                producers["/nix/store/" + item["value"]["outPath"]] = (
+                    "/nix/store/" + key["drvPath"]
+                )
+
     def build_traces(self, drvs: list[str]) -> dict[str, str]:
         """outPath -> producing drv, via `nix store build-trace info`
         (takes drv installables, not raw paths). Impure drvs have no
         realisation by design — the query errors instead of answering
-        empty, so that one case reads as no entries."""
+        empty, so failing chunks bisect to isolate them without dropping
+        valid siblings."""
         producers: dict[str, str] = {}
         for chunk in batched(drvs, 100):
-            try:
-                raw = json.loads(
-                    self._run_nix(
-                        "store", "build-trace", "info", "--json",
-                        *[f"{d}^*" for d in chunk],
-                    )
-                )
-            except DyndrvError as err:
-                if "unbuilt derivation" not in str(err):
-                    raise
-                continue
-            for item in raw:
-                key = cast(dict, item.get("key"))
-                if key:
-                    producers["/nix/store/" + item["value"]["outPath"]] = (
-                        "/nix/store/" + key["drvPath"]
-                    )
+            self._query_trace_chunk(chunk, producers)
         return producers
 
     def trace_closure(self, installable: str) -> list[dict[str, str]]:
