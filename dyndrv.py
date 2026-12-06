@@ -546,7 +546,9 @@ def receipt_to_json(
 LIST_CAP = 20
 
 
-def render_diff(a: Receipt, b: Receipt, d: Diff) -> str:
+def render_diff(
+    a: Receipt, b: Receipt, d: Diff, limit: int | None = LIST_CAP
+) -> str:
     lines: list[str] = [
         "A: " + render_receipt(a),
         "B: " + render_receipt(b),
@@ -561,9 +563,10 @@ def render_diff(a: Receipt, b: Receipt, d: Diff) -> str:
         lines.append("")
         lines.append(title + ":")
         paths = sorted(entries)
-        for drv in paths[:LIST_CAP]:
+        shown = paths if limit is None else paths[:limit]
+        for drv in shown:
             lines.append(f"  {short(drv)}  [{entries[drv]}]")
-        rest = len(paths) - LIST_CAP
+        rest = len(paths) - len(shown)
         if rest > 0:
             lines.append(f"  … and {rest} more")
     return "\n".join(lines)
@@ -698,7 +701,9 @@ def trace_to_json(
     return out
 
 
-def render_trace_diff(a: TraceReceipt, b: TraceReceipt, d: TraceDiff) -> str:
+def render_trace_diff(
+    a: TraceReceipt, b: TraceReceipt, d: TraceDiff, limit: int | None = LIST_CAP
+) -> str:
     lines: list[str] = [
         "A: " + render_trace_receipt(a),
         "B: " + render_trace_receipt(b),
@@ -713,12 +718,29 @@ def render_trace_diff(a: TraceReceipt, b: TraceReceipt, d: TraceDiff) -> str:
         lines.append("")
         lines.append(title + ":")
         paths = sorted(entries)
-        for out in paths[:LIST_CAP]:
+        shown = paths if limit is None else paths[:limit]
+        for out in shown:
             lines.append(f"  {short(out)}  [{short(entries[out])}]")
-        rest = len(paths) - LIST_CAP
+        rest = len(paths) - len(shown)
         if rest > 0:
             lines.append(f"  … and {rest} more")
     return "\n".join(lines)
+
+
+def trace_diff_to_json(
+    a: TraceReceipt, b: TraceReceipt, d: TraceDiff
+) -> dict[str, object]:
+    return {
+        "a": vars(a),
+        "b": vars(b),
+        "carried": d.carried,
+        "added": [
+            {"out": out, "drv": drv} for out, drv in sorted(d.added.items())
+        ],
+        "removed": [
+            {"out": out, "drv": drv} for out, drv in sorted(d.removed.items())
+        ],
+    }
 
 
 app = typer.Typer(add_completion=False)
@@ -792,6 +814,12 @@ def diff(
     a: str = typer.Argument(help="store path of result A (the earlier build)"),
     b: str = typer.Argument(help="store path of result B (the later build)"),
     as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
+    show_all: bool = typer.Option(
+        False, "--all", help="list all added/removed drvs without truncation"
+    ),
+    limit: int = typer.Option(
+        LIST_CAP, "--limit", help="max added/removed drvs to list"
+    ),
 ):
     """What re-ran between two builds, as a receipt."""
     nix = NixStore()
@@ -804,7 +832,7 @@ def diff(
         if as_json:
             typer.echo(json.dumps(diff_to_json(ra, rb, d), indent=2))
         else:
-            typer.echo(render_diff(ra, rb, d))
+            typer.echo(render_diff(ra, rb, d, limit=None if show_all else limit))
     except DyndrvError as err:
         typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
@@ -874,6 +902,13 @@ def trace(
 def tracediff(
     a: str = typer.Argument(help="--json output of an earlier `dyndrv trace`"),
     b: str = typer.Argument(help="--json output of a later `dyndrv trace`"),
+    as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
+    show_all: bool = typer.Option(
+        False, "--all", help="list all added/removed outputs without truncation"
+    ),
+    limit: int = typer.Option(
+        LIST_CAP, "--limit", help="max added/removed outputs to list"
+    ),
 ):
     """What re-ran between two dynamic builds, from saved trace
     closures: carried = the identical artifact, a cache hit for B."""
@@ -885,7 +920,12 @@ def tracediff(
         ra = trace_receipt(nix, ja["entries"])
         rb = trace_receipt(nix, jb["entries"])
         d = diff_traces(ja["entries"], jb["entries"])
-        typer.echo(render_trace_diff(ra, rb, d))
+        if as_json:
+            typer.echo(json.dumps(trace_diff_to_json(ra, rb, d), indent=2))
+        else:
+            typer.echo(
+                render_trace_diff(ra, rb, d, limit=None if show_all else limit)
+            )
     except (OSError, json.JSONDecodeError, KeyError) as err:
         typer.secho(f"error: not a trace file: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
