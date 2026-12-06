@@ -627,8 +627,27 @@ def render_diff(
     return "\n".join(lines)
 
 
-def diff_to_json(a: Receipt, b: Receipt, d: Diff) -> dict[str, object]:
-    return {
+def pair_blind_spot_warnings(ga: Graph, gb: Graph) -> list[str]:
+    """Collect blind-spot warnings for a pair of graphs (diff / verify)."""
+    wa = blind_spot_warning(ga)
+    wb = blind_spot_warning(gb)
+    if wa and wb and wa == wb:
+        return [wa]
+    out: list[str] = []
+    if wa:
+        out.append(f"A: {wa}")
+    if wb:
+        out.append(f"B: {wb}")
+    return out
+
+
+def diff_to_json(
+    a: Receipt,
+    b: Receipt,
+    d: Diff,
+    warnings: list[str] | None = None,
+) -> dict[str, object]:
+    out: dict[str, object] = {
         "a": vars(a),
         "b": vars(b),
         "carried": d.carried,
@@ -639,6 +658,9 @@ def diff_to_json(a: Receipt, b: Receipt, d: Diff) -> dict[str, object]:
             {"path": path, "kind": kind} for path, kind in sorted(d.removed.items())
         ],
     }
+    if warnings:
+        out["warnings"] = warnings
+    return out
 
 
 def render_issue(i: Issue) -> str:
@@ -684,12 +706,16 @@ def issue_to_json(i: Issue) -> dict[str, object]:
 
 
 def verify_to_json(
-    issues: list[Issue], a: Receipt, b: Receipt, d: Diff
+    issues: list[Issue],
+    a: Receipt,
+    b: Receipt,
+    d: Diff,
+    warnings: list[str] | None = None,
 ) -> dict[str, object]:
     return {
         "identical": not issues,
         "issues": [issue_to_json(i) for i in issues],
-        **diff_to_json(a, b, d),
+        **diff_to_json(a, b, d, warnings),
     }
 
 
@@ -910,10 +936,13 @@ def diff(
         d = diff_graphs(ga, gb)
         ra = receipt(nix, ga)
         rb = receipt(nix, gb)
+        warnings = pair_blind_spot_warnings(ga, gb)
         if as_json:
-            typer.echo(json.dumps(diff_to_json(ra, rb, d), indent=2))
+            typer.echo(json.dumps(diff_to_json(ra, rb, d, warnings), indent=2))
         else:
             typer.echo(render_diff(ra, rb, d, limit=None if show_all else limit))
+            for w in warnings:
+                typer.secho(f"warning: {w}", fg=typer.colors.YELLOW, err=True)
     except DyndrvError as err:
         typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
@@ -938,14 +967,21 @@ def verify(
         d = diff_graphs(ga, gb)
         ra = receipt(nix, ga)
         rb = receipt(nix, gb)
+        warnings = pair_blind_spot_warnings(ga, gb)
         if as_json:
-            typer.echo(json.dumps(verify_to_json(issues, ra, rb, d), indent=2))
+            typer.echo(
+                json.dumps(
+                    verify_to_json(issues, ra, rb, d, warnings), indent=2
+                )
+            )
         else:
             output = render_verify(issues, ra, rb, d)
             if issues:
                 typer.secho(output, fg=typer.colors.RED)
             else:
                 typer.secho(output, fg=typer.colors.GREEN)
+            for w in warnings:
+                typer.secho(f"warning: {w}", fg=typer.colors.YELLOW, err=True)
     except DyndrvError as err:
         typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
