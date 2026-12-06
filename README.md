@@ -33,6 +33,7 @@ dyndrv why before.json after.json addr2line
 ### `dyndrv diff` (one-line C edit on OpenSSL via `nixgg`)
 
 ```text
+$ dyndrv diff openssl-before.json openssl-after.json
 A: 2233 drvs → 2234 outputs
 B: 2233 drvs → 2234 outputs
 
@@ -42,6 +43,7 @@ B: 2233 drvs → 2234 outputs
 ### `dyndrv why` (debugging a 163-crate cache bust in `cargo-dyndrv`)
 
 ```text
+$ dyndrv why before.json after.json
 163 paired changed drvs
 
 top root causes (non-cascaded):
@@ -53,9 +55,13 @@ top root causes (non-cascaded):
   builder: rustc-wrapper-1.98.1/bin/rustc → rustc-wrapper-1.97.1/bin/rustc  (138 drvs)
 ```
 
-Filtering to a single crate (`dyndrv why before.json after.json addr2line`):
+Filtering to a single crate:
 
 ```text
+$ dyndrv why before.json after.json addr2line
+1 paired changed drv
+
+changed derivations:
   addr2line-0.25.1:
     builder: rustc-wrapper-1.98.1/bin/rustc → rustc-wrapper-1.97.1/bin/rustc
     inputSrc: gcc-wrapper-15.3.0 (z4c6k0mr… → l5qkpzsr…)
