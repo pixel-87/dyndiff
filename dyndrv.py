@@ -79,15 +79,22 @@ class NixStore:
 
     def build_traces(self, drvs: list[str]) -> dict[str, str]:
         """outPath -> producing drv, via `nix store build-trace info`
-        (takes drv installables, not raw paths)."""
+        (takes drv installables, not raw paths). Impure drvs have no
+        realisation by design — the query errors instead of answering
+        empty, so that one case reads as no entries."""
         producers: dict[str, str] = {}
         for chunk in batched(drvs, 100):
-            raw = json.loads(
-                self._run_nix(
-                    "store", "build-trace", "info", "--json",
-                    *[f"{d}^*" for d in chunk],
+            try:
+                raw = json.loads(
+                    self._run_nix(
+                        "store", "build-trace", "info", "--json",
+                        *[f"{d}^*" for d in chunk],
+                    )
                 )
-            )
+            except DyndrvError as err:
+                if "unbuilt derivation" not in str(err):
+                    raise
+                continue
             for item in raw:
                 key = cast(dict, item.get("key"))
                 if key:
@@ -136,6 +143,9 @@ class NixStore:
         provenance signal Nix records. Flight-recorder semantics:
         substituted-then-rebuilt counts as built."""
         root = "/nix/var/log/nix/drvs"
+        remote = os.environ.get("NIX_REMOTE", "")
+        if "root=" in remote:
+            root = remote.split("root=", 1)[1].rstrip("/") + "/nix/var/log/nix/drvs"
         name = drv.rsplit("/", 1)[-1]
         for suffix in (".bz2", ".xz", ".gz", ""):
             if os.path.exists(f"{root}/{name[:2]}/{name[2:]}{suffix}"):
