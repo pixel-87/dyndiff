@@ -10,10 +10,11 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Annotated, Any, Callable, Iterator, TextIO, TypeVar, cast
+from typing import Annotated, Any, Callable, TextIO, TypeVar, cast
 from urllib.parse import parse_qs, urlsplit
 
 import typer
@@ -177,8 +178,11 @@ class TraceReceipt:
 @dataclass
 class TraceDiff:
     carried: int
-    added: dict[str, str]  # out -> drv, read from B
-    removed: dict[str, str]  # out -> drv, read from A
+    added: list[tuple[str, str]]  # (out, drv) pairs from B
+    removed: list[tuple[str, str]]  # (out, drv) pairs from A
+    early_cutoff: list[tuple[str, str, str]] = field(
+        default_factory=list
+    )  # (out, drv_a, drv_b): rebuilt with different drv, identical CA output
 
 
 def trace_counts(entries: list[dict[str, str]]) -> TraceCounts:
@@ -203,15 +207,49 @@ def trace_receipt(nix: NixStore, entries: list[dict[str, str]]) -> TraceReceipt:
     )
 
 
+def _group_drvs_by_out(entries: list[dict[str, str]]) -> dict[str, set[str]]:
+    by_out: dict[str, set[str]] = {}
+    for e in entries:
+        by_out.setdefault(e["out"], set()).add(e["drv"])
+    return by_out
+
+
 def diff_traces(a: list[dict[str, str]], b: list[dict[str, str]]) -> TraceDiff:
-    """Compare two trace closures by output identity: carried = the identical
-    artifact, a cache hit for B."""
-    a_outs = {e["out"]: e["drv"] for e in a}
-    b_outs = {e["out"]: e["drv"] for e in b}
+    """Compare two trace closures by output identity:
+    - carried: identical output and no new drv ran for it (cache hit)
+    - early_cutoff: identical CA output produced by a new drv (rebuilt, cutoff)
+    - added / removed: (out, drv) pairs present on only one side."""
+    a_outs = _group_drvs_by_out(a)
+    b_outs = _group_drvs_by_out(b)
+
+    carried = 0
+    early_cutoff: list[tuple[str, str, str]] = []
+    for out in sorted(a_outs.keys() & b_outs.keys()):
+        sa, sb = a_outs[out], b_outs[out]
+        new_drvs = sorted(sb - sa)
+        if not new_drvs:
+            carried += 1
+            continue
+        old_drvs = sorted(sa - sb) or sorted(sa)
+        for idx, drv_b in enumerate(new_drvs):
+            drv_a = old_drvs[min(idx, len(old_drvs) - 1)]
+            early_cutoff.append((out, drv_a, drv_b))
+
+    added = [
+        (out, drv)
+        for out in sorted(b_outs.keys() - a_outs.keys())
+        for drv in sorted(b_outs[out])
+    ]
+    removed = [
+        (out, drv)
+        for out in sorted(a_outs.keys() - b_outs.keys())
+        for drv in sorted(a_outs[out])
+    ]
     return TraceDiff(
-        carried=len(a_outs.keys() & b_outs.keys()),
-        added={o: b_outs[o] for o in b_outs.keys() - a_outs.keys()},
-        removed={o: a_outs[o] for o in a_outs.keys() - b_outs.keys()},
+        carried=carried,
+        added=added,
+        removed=removed,
+        early_cutoff=early_cutoff,
     )
 
 
@@ -544,18 +582,17 @@ def analyze_why(
     """Pair changed outputs across two traces by name, inspect their .drvs,
     and separate direct root-cause changes from cascaded rebuilds."""
     d = diff_traces(a_entries, b_entries)
-    trace_changed = (
-        set(d.added.keys())
-        | set(d.removed.keys())
-        | set(d.added.values())
-        | set(d.removed.values())
-    )
+    trace_changed = {
+        path
+        for pair in (*d.added, *d.removed)
+        for path in pair
+    }
 
     rem_by_name: dict[str, list[tuple[str, str]]] = {}
     add_by_name: dict[str, list[tuple[str, str]]] = {}
-    for out, drv in sorted(d.removed.items()):
+    for out, drv in d.removed:
         rem_by_name.setdefault(store_name(out), []).append((out, drv))
-    for out, drv in sorted(d.added.items()):
+    for out, drv in d.added:
         add_by_name.setdefault(store_name(out), []).append((out, drv))
 
     needle = target.lower() if target else None
@@ -640,9 +677,9 @@ def analyze_why(
 
     rem_outs_by_drv: dict[str, list[str]] = {}
     add_outs_by_drv: dict[str, list[str]] = {}
-    for out, drv in sorted(d.removed.items()):
+    for out, drv in d.removed:
         rem_outs_by_drv.setdefault(drv, []).append(out)
-    for out, drv in sorted(d.added.items()):
+    for out, drv in d.added:
         add_outs_by_drv.setdefault(drv, []).append(out)
 
     pairs: list[DrvWhy] = []
@@ -1087,40 +1124,62 @@ def render_trace_diff(
     color: bool = False,
 ) -> str:
     paint = _Painter(color)
+    summary = [
+        paint(
+            plural(len(d.added), "added output"),
+            fg=typer.colors.GREEN if d.added else None,
+        ),
+        paint(
+            plural(len(d.removed), "removed output"),
+            fg=typer.colors.RED if d.removed else None,
+        ),
+    ]
+    if d.early_cutoff:
+        summary.append(
+            paint(
+                plural(len(d.early_cutoff), "early cutoff"),
+                fg=typer.colors.YELLOW,
+            )
+        )
+    summary.append(paint(f"{d.carried} carried over", dim=True))
+
     lines: list[str] = [
         paint("A:", bold=True) + " " + render_trace_counts(a),
         paint("B:", bold=True) + " " + render_trace_counts(b),
         "",
-        paint(
-            plural(len(d.added), "added output"),
-            fg=typer.colors.GREEN if d.added else None,
-        )
-        + ", "
-        + paint(
-            plural(len(d.removed), "removed output"),
-            fg=typer.colors.RED if d.removed else None,
-        )
-        + ", "
-        + paint(f"{d.carried} carried over", dim=True),
+        ", ".join(summary),
     ]
-    for title, entries, fg in (
-        ("added", d.added, typer.colors.GREEN),
-        ("removed", d.removed, typer.colors.RED),
-    ):
-        if not entries:
+    sections: list[tuple[str, list[tuple[str, str]], str]] = [
+        (
+            "added",
+            [(short(out), short(drv)) for out, drv in d.added],
+            typer.colors.GREEN,
+        ),
+        (
+            "removed",
+            [(short(out), short(drv)) for out, drv in d.removed],
+            typer.colors.RED,
+        ),
+        (
+            "early cutoff",
+            [
+                (short(out), format_path_change(drv_a, drv_b))
+                for out, drv_a, drv_b in d.early_cutoff
+            ],
+            typer.colors.YELLOW,
+        ),
+    ]
+    for title, rows, fg in sections:
+        if not rows:
             continue
         lines.append("")
         lines.append(paint(title + ":", fg=fg, bold=True))
-        paths = sorted(entries)
-        shown = paths if limit is None else paths[:limit]
-        for out in shown:
+        shown = rows if limit is None else rows[:limit]
+        for label, meta in shown:
             lines.append(
-                "  "
-                + paint(short(out), fg=fg)
-                + "  "
-                + paint(f"[{short(entries[out])}]", dim=True)
+                "  " + paint(label, fg=fg) + "  " + paint(f"[{meta}]", dim=True)
             )
-        rest = len(paths) - len(shown)
+        rest = len(rows) - len(shown)
         if rest > 0:
             lines.append(paint(f"  … and {rest} more", dim=True))
     return "\n".join(lines)
@@ -1133,12 +1192,12 @@ def trace_diff_to_json(
         "a": vars(a),
         "b": vars(b),
         "carried": d.carried,
-        "added": [
-            {"out": out, "drv": drv} for out, drv in sorted(d.added.items())
+        "early_cutoff": [
+            {"out": out, "drv_a": drv_a, "drv_b": drv_b}
+            for out, drv_a, drv_b in d.early_cutoff
         ],
-        "removed": [
-            {"out": out, "drv": drv} for out, drv in sorted(d.removed.items())
-        ],
+        "added": [{"out": out, "drv": drv} for out, drv in d.added],
+        "removed": [{"out": out, "drv": drv} for out, drv in d.removed],
     }
 
 
@@ -1173,7 +1232,7 @@ TraceArgB = Annotated[
 @contextmanager
 def _cli_errors(
     error_code: int = 1, color_mode: ColorMode = ColorMode.auto
-) -> Iterator[None]:
+) -> Generator[None]:
     try:
         yield
     except DyndiffError as err:
@@ -1281,7 +1340,7 @@ def diff(
                     ca, cb, d, limit=None if show_all else limit, color=styled
                 )
             ),
-            has_diff=bool(d.added or d.removed),
+            has_diff=bool(d.added or d.removed or d.early_cutoff),
             quiet=quiet,
             exit_code=exit_code,
             styled=styled,

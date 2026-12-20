@@ -13,5 +13,6 @@ pkgs.mkShellNoCC {
     ruff
     python
     just
+    basedpyright
   ];
 }

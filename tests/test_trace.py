@@ -113,11 +113,11 @@ class TraceDiffTests(unittest.TestCase):
         cb = dyndiff.TraceCounts(drvs=n, outputs=n)
         d = dyndiff.TraceDiff(
             carried=1,
-            added={
-                f"/nix/store/{i:032d}-out{i}": f"/nix/store/{i:032d}-out{i}.drv"
+            added=[
+                (f"/nix/store/{i:032d}-out{i}", f"/nix/store/{i:032d}-out{i}.drv")
                 for i in range(n)
-            },
-            removed={},
+            ],
+            removed=[],
         )
         return ca, cb, d
 
@@ -132,8 +132,35 @@ class TraceDiffTests(unittest.TestCase):
         ]
         d = dyndiff.diff_traces(a, b)
         self.assertEqual(d.carried, 1)
-        self.assertEqual(d.added, {"/nix/store/3-new": "/nix/store/b-new.drv"})
-        self.assertEqual(d.removed, {"/nix/store/2-old": "/nix/store/a-old.drv"})
+        self.assertEqual(d.early_cutoff, [])
+        self.assertEqual(d.added, [("/nix/store/3-new", "/nix/store/b-new.drv")])
+        self.assertEqual(d.removed, [("/nix/store/2-old", "/nix/store/a-old.drv")])
+
+    def test_diff_traces_separates_early_cutoff_and_keeps_same_output_drvs(self):
+        out_o = "/nix/store/11111111111111111111111111111111-ftglyph.o"
+        drv_a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ftglyph.o.drv"
+        drv_b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-ftglyph.o.drv"
+        shared_out = "/nix/store/22222222222222222222222222222222-empty"
+        d1 = "/nix/store/cccccccccccccccccccccccccccccccc-empty1.drv"
+        d2 = "/nix/store/dddddddddddddddddddddddddddddddd-empty2.drv"
+
+        d = dyndiff.diff_traces(
+            [{"drv": drv_a, "out": out_o}],
+            [
+                {"drv": drv_b, "out": out_o},
+                {"drv": d1, "out": shared_out},
+                {"drv": d2, "out": shared_out},
+            ],
+        )
+        self.assertEqual(d.carried, 0)
+        self.assertEqual(d.early_cutoff, [(out_o, drv_a, drv_b)])
+        self.assertEqual(d.added, [(shared_out, d1), (shared_out, d2)])
+
+        rendered = dyndiff.render_trace_diff(
+            dyndiff.TraceCounts(1, 1), dyndiff.TraceCounts(3, 2), d
+        )
+        self.assertIn("1 early cutoff", rendered)
+        self.assertIn("ftglyph.o.drv (aaaaaaaa… → bbbbbbbb…)", rendered)
 
     def test_render_trace_diff_respects_limit_and_all(self):
         ra, rb, d = self._sample(25)
