@@ -278,6 +278,38 @@ class WhyTests(unittest.TestCase):
         self.assertEqual(len(j["pairs"]), 1)
         self.assertTrue(j["pairs"][0]["missing"])
 
+    def test_version_bumped_inputs_pair_by_pname(self):
+        da = "/nix/store/11111111111111111111111111111111-app.drv"
+        db = "/nix/store/22222222222222222222222222222222-app.drv"
+        oa = "/nix/store/11111111111111111111111111111111-app"
+        ob = "/nix/store/22222222222222222222222222222222-app"
+        nix = self.FakeWhyNix(
+            {
+                da: self._drv(
+                    "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-rustc-wrapper-1.98.1/bin/rustc",
+                    srcs=[
+                        "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-rustc-wrapper-1.98.1",
+                        "/nix/store/cccccccccccccccccccccccccccccccc-old-only",
+                    ],
+                ),
+                db: self._drv(
+                    "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-rustc-wrapper-1.97.1/bin/rustc",
+                    srcs=[
+                        "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-rustc-wrapper-1.97.1",
+                        "/nix/store/dddddddddddddddddddddddddddddddd-new-only",
+                    ],
+                ),
+            }
+        )
+        report = dyndiff.analyze_why(
+            nix, [{"drv": da, "out": oa}], [{"drv": db, "out": ob}]
+        )
+        causes = {label for label, _ in report.root_causes}
+        self.assertIn("inputSrc: rustc-wrapper (1.98.1 → 1.97.1)", causes)
+        self.assertIn("builder: rustc-wrapper/bin/rustc (1.98.1 → 1.97.1)", causes)
+        self.assertIn("inputSrc: - old-only", causes)
+        self.assertIn("inputSrc: + new-only", causes)
+
 
 class TraceSchemaTests(unittest.TestCase):
     def _write_json(self, tmpdir, name, obj):

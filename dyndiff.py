@@ -6,16 +6,19 @@ from __future__ import annotations
 import difflib
 import json
 import os
+import re
 import subprocess
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Iterator, cast
+from typing import Any, Callable, Iterator, TypeVar, cast
 from urllib.parse import parse_qs, urlsplit
 
 import typer
 
 SCHEMA_VERSION = 1
+_T = TypeVar("_T")
+_VERSION_SPLIT_RE = re.compile(r"-(?=[0-9])")
 
 
 class DyndiffError(Exception):
@@ -192,11 +195,38 @@ def store_name(path: str) -> str:
     return name
 
 
+def split_drv_name(name: str) -> tuple[str, str, str]:
+    """Split a store name into (pname, version, tail) following Nix's
+    `parseDrvName` rule (first `-` followed by a digit), preserving `.drv`
+    or `/subpath` tails."""
+    tail = ""
+    if "/" in name:
+        base, rest = name.split("/", 1)
+        tail = "/" + rest
+    elif name.endswith(".drv"):
+        base, tail = name[:-4], ".drv"
+    else:
+        base = name
+    m = _VERSION_SPLIT_RE.search(base)
+    if m and m.start() > 0:
+        return base[: m.start()], base[m.start() + 1 :], tail
+    return base, "", tail
+
+
+def _version_pair_key(path: str) -> tuple[str, str] | None:
+    pname, ver, tail = split_drv_name(store_name(path))
+    return (pname, tail) if ver else None
+
+
 def format_path_change(a: str, b: str) -> str:
     ha, na = store_parts(a)
     hb, nb = store_parts(b)
     if na == nb and ha and hb:
         return f"{na} ({ha}… → {hb}…)"
+    pa, va, ta = split_drv_name(na)
+    pb, vb, tb = split_drv_name(nb)
+    if pa == pb and ta == tb and va and vb and va != vb:
+        return f"{pa}{ta} ({va} → {vb})"
     return f"{na} → {nb}"
 
 
@@ -282,55 +312,79 @@ class WhyReport:
     root_causes: list[tuple[str, int]]
 
 
+def _pair_by_key(
+    la: list[_T],
+    lb: list[_T],
+    key_fn: Callable[[_T], object | None],
+) -> tuple[list[tuple[_T, _T]], list[_T], list[_T]]:
+    b_buckets: dict[object, list[int]] = {}
+    for idx, item in enumerate(lb):
+        key = key_fn(item)
+        if key is not None:
+            b_buckets.setdefault(key, []).append(idx)
+    paired: list[tuple[_T, _T]] = []
+    used_a: set[int] = set()
+    used_b: set[int] = set()
+    for ia, item_a in enumerate(la):
+        key = key_fn(item_a)
+        if key is None:
+            continue
+        bucket = b_buckets.get(key)
+        if bucket:
+            ib = bucket.pop(0)
+            used_a.add(ia)
+            used_b.add(ib)
+            paired.append((item_a, lb[ib]))
+    rem_a = [item for i, item in enumerate(la) if i not in used_a]
+    rem_b = [item for i, item in enumerate(lb) if i not in used_b]
+    return paired, rem_a, rem_b
+
+
 def _pair_store_sets(
     kind: str,
     only_a: set[str],
     only_b: set[str],
     trace_changed: set[str],
 ) -> list[InputChange]:
-    by_a: dict[str, list[str]] = {}
-    by_b: dict[str, list[str]] = {}
-    for p in sorted(only_a):
-        by_a.setdefault(store_name(p), []).append(p)
-    for p in sorted(only_b):
-        by_b.setdefault(store_name(p), []).append(p)
+    rem_a = sorted(only_a, key=lambda p: (store_name(p), p))
+    rem_b = sorted(only_b, key=lambda p: (store_name(p), p))
 
-    changes: list[InputChange] = []
-    for name in sorted(by_a.keys() | by_b.keys()):
-        la = by_a.get(name, [])
-        lb = by_b.get(name, [])
-        n_pair = min(len(la), len(lb))
-        for pa, pb in zip(la[:n_pair], lb[:n_pair]):
-            changes.append(
-                InputChange(
-                    kind=kind,
-                    change="changed",
-                    label=format_path_change(pa, pb),
-                    a=pa,
-                    b=pb,
-                    cascaded=(pa in trace_changed or pb in trace_changed),
-                )
-            )
-        for pa in la[n_pair:]:
-            changes.append(
-                InputChange(
-                    kind=kind,
-                    change="removed",
-                    label=f"- {store_name(pa)}",
-                    a=pa,
-                    cascaded=(pa in trace_changed),
-                )
-            )
-        for pb in lb[n_pair:]:
-            changes.append(
-                InputChange(
-                    kind=kind,
-                    change="added",
-                    label=f"+ {store_name(pb)}",
-                    b=pb,
-                    cascaded=(pb in trace_changed),
-                )
-            )
+    matched, rem_a, rem_b = _pair_by_key(rem_a, rem_b, store_name)
+    v_matched, rem_a, rem_b = _pair_by_key(rem_a, rem_b, _version_pair_key)
+    matched.extend(v_matched)
+
+    changes: list[InputChange] = [
+        InputChange(
+            kind=kind,
+            change="changed",
+            label=format_path_change(pa, pb),
+            a=pa,
+            b=pb,
+            cascaded=(pa in trace_changed or pb in trace_changed),
+        )
+        for pa, pb in matched
+    ]
+    changes.extend(
+        InputChange(
+            kind=kind,
+            change="removed",
+            label=f"- {store_name(pa)}",
+            a=pa,
+            cascaded=(pa in trace_changed),
+        )
+        for pa in rem_a
+    )
+    changes.extend(
+        InputChange(
+            kind=kind,
+            change="added",
+            label=f"+ {store_name(pb)}",
+            b=pb,
+            cascaded=(pb in trace_changed),
+        )
+        for pb in rem_b
+    )
+    changes.sort(key=lambda ic: (store_name(ic.a or ic.b or ""), ic.change))
     return changes
 
 
@@ -374,33 +428,6 @@ def _drv_shape_key(
         if "/nix/store/" not in a and not a.startswith("metadata=")
     )
     return (exe, stable_args)
-
-
-def _pair_by_key(
-    la: list[tuple[str, str]],
-    lb: list[tuple[str, str]],
-    key_fn,
-) -> tuple[
-    list[tuple[tuple[str, str], tuple[str, str]]],
-    list[tuple[str, str]],
-    list[tuple[str, str]],
-]:
-    b_buckets: dict[object, list[int]] = {}
-    for idx, item in enumerate(lb):
-        b_buckets.setdefault(key_fn(item), []).append(idx)
-    paired: list[tuple[tuple[str, str], tuple[str, str]]] = []
-    used_a: set[int] = set()
-    used_b: set[int] = set()
-    for ia, item_a in enumerate(la):
-        bucket = b_buckets.get(key_fn(item_a))
-        if bucket:
-            ib = bucket.pop(0)
-            used_a.add(ia)
-            used_b.add(ib)
-            paired.append((item_a, lb[ib]))
-    rem_a = [item for i, item in enumerate(la) if i not in used_a]
-    rem_b = [item for i, item in enumerate(lb) if i not in used_b]
-    return paired, rem_a, rem_b
 
 
 def analyze_why(
