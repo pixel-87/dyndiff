@@ -8,11 +8,14 @@ import json
 import os
 import subprocess
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Iterator, cast
 from urllib.parse import parse_qs, urlsplit
 
 import typer
+
+SCHEMA_VERSION = 1
 
 
 class DyndiffError(Exception):
@@ -751,7 +754,10 @@ def trace_to_json(
     r: TraceReceipt,
     warning: str | None = None,
 ) -> dict[str, object]:
-    out: dict[str, object] = {"installable": installable}
+    out: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION,
+        "installable": installable,
+    }
     if result is not None:
         out["result"] = result
     out["entries"] = entries
@@ -759,6 +765,45 @@ def trace_to_json(
     if warning:
         out["warning"] = warning
     return out
+
+
+def load_trace_entries(path: str) -> list[dict[str, str]]:
+    """Load and validate entries from a saved `dyndiff trace --json` file."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError) as err:
+        raise DyndiffError(f"not a trace file ({path}): {err}") from err
+
+    if not isinstance(data, dict):
+        raise DyndiffError(f"not a trace file ({path}): expected JSON object")
+
+    if "schema_version" in data:
+        ver = data["schema_version"]
+        if isinstance(ver, bool) or not isinstance(ver, int):
+            raise DyndiffError(
+                f"not a trace file ({path}): invalid schema_version {ver!r}"
+            )
+        if ver < 1 or ver > SCHEMA_VERSION:
+            raise DyndiffError(
+                f"unsupported trace schema_version {ver} in {path} "
+                f"(supported: 1..{SCHEMA_VERSION})"
+            )
+
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        raise DyndiffError(f"not a trace file ({path}): missing 'entries' list")
+
+    for idx, entry in enumerate(entries):
+        if (
+            not isinstance(entry, dict)
+            or not isinstance(entry.get("drv"), str)
+            or not isinstance(entry.get("out"), str)
+        ):
+            raise DyndiffError(
+                f"not a trace file ({path}): entries[{idx}] must have string 'drv' and 'out'"
+            )
+    return cast(list[dict[str, str]], entries)
 
 
 LIST_CAP = 20
@@ -813,6 +858,15 @@ def trace_diff_to_json(
 app = typer.Typer(add_completion=False)
 
 
+@contextmanager
+def _cli_errors() -> Iterator[None]:
+    try:
+        yield
+    except DyndiffError as err:
+        typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+
 @app.callback()
 def callback():
     """Build-trace receipts and incremental diffs for dynamic Nix builds."""
@@ -831,7 +885,7 @@ def trace(
     """Receipt for a dynamic build's realized graph, read from Nix's
     build-trace table. Save `--json` output to diff two builds later."""
     nix = NixStore()
-    try:
+    with _cli_errors():
         result = None if no_build else nix.build_installable(installable)
         entries = nix.trace_closure(installable)
         r = trace_receipt(nix, entries)
@@ -847,9 +901,6 @@ def trace(
             typer.echo(render_trace_receipt(r))
             if warn:
                 typer.secho(f"warning: {warn}", fg=typer.colors.YELLOW, err=True)
-    except DyndiffError as err:
-        typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(1)
 
 
 @app.command()
@@ -866,22 +917,18 @@ def diff(
 ):
     """What re-ran between two dynamic builds, from saved trace closures:
     carried = identical artifact (cache hit for B)."""
-    try:
-        with open(a) as fa, open(b) as fb:
-            ja = cast(dict[str, Any], json.load(fa))
-            jb = cast(dict[str, Any], json.load(fb))
-        ca = trace_counts(ja["entries"])
-        cb = trace_counts(jb["entries"])
-        d = diff_traces(ja["entries"], jb["entries"])
+    with _cli_errors():
+        entries_a = load_trace_entries(a)
+        entries_b = load_trace_entries(b)
+        ca = trace_counts(entries_a)
+        cb = trace_counts(entries_b)
+        d = diff_traces(entries_a, entries_b)
         if as_json:
             typer.echo(json.dumps(trace_diff_to_json(ca, cb, d), indent=2))
         else:
             typer.echo(
                 render_trace_diff(ca, cb, d, limit=None if show_all else limit)
             )
-    except (OSError, json.JSONDecodeError, KeyError) as err:
-        typer.secho(f"error: not a trace file: {err}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(1)
 
 
 @app.command()
@@ -903,11 +950,10 @@ def why(
     files by pairing changed outputs and diffing their .drvs (`nix-diff` for
     dynamic builds)."""
     nix = NixStore()
-    try:
-        with open(a) as fa, open(b) as fb:
-            ja = cast(dict[str, Any], json.load(fa))
-            jb = cast(dict[str, Any], json.load(fb))
-        report = analyze_why(nix, ja["entries"], jb["entries"], target=target)
+    with _cli_errors():
+        entries_a = load_trace_entries(a)
+        entries_b = load_trace_entries(b)
+        report = analyze_why(nix, entries_a, entries_b, target=target)
         if as_json:
             typer.echo(json.dumps(why_to_json(report), indent=2))
         else:
@@ -918,12 +964,6 @@ def why(
                     limit=None if show_all else limit,
                 )
             )
-    except (OSError, json.JSONDecodeError, KeyError) as err:
-        typer.secho(f"error: not a trace file: {err}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(1)
-    except DyndiffError as err:
-        typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
-        raise typer.Exit(1)
 
 
 def main():

@@ -1,5 +1,6 @@
 """Unit tests for `dyndiff trace` and `dyndiff diff`."""
 
+import json
 import os
 import subprocess
 import sys
@@ -35,9 +36,11 @@ class TraceTests(unittest.TestCase):
         r = dyndiff.TraceReceipt(drvs=1, outputs=1, built=1, substituted=0)
 
         with_res = dyndiff.trace_to_json(".#foo", "/nix/store/1-foo", entries, r)
+        self.assertEqual(with_res["schema_version"], dyndiff.SCHEMA_VERSION)
         self.assertEqual(with_res["result"], "/nix/store/1-foo")
 
         without_res = dyndiff.trace_to_json(".#foo", None, entries, r)
+        self.assertEqual(without_res["schema_version"], dyndiff.SCHEMA_VERSION)
         self.assertNotIn("result", without_res)
         self.assertEqual(without_res["installable"], ".#foo")
         self.assertNotIn("warning", without_res)
@@ -274,6 +277,33 @@ class WhyTests(unittest.TestCase):
         j = dyndiff.why_to_json(report)
         self.assertEqual(len(j["pairs"]), 1)
         self.assertTrue(j["pairs"][0]["missing"])
+
+
+class TraceSchemaTests(unittest.TestCase):
+    def _write_json(self, tmpdir, name, obj):
+        path = os.path.join(tmpdir, name)
+        with open(path, "w") as f:
+            json.dump(obj, f)
+        return path
+
+    def test_load_trace_entries_validates_schema_and_shape(self):
+        entry = {"drv": "/nix/store/a-foo.drv", "out": "/nix/store/1-foo"}
+        with tempfile.TemporaryDirectory() as tmp:
+            v1 = self._write_json(
+                tmp, "v1.json", {"schema_version": 1, "entries": [entry]}
+            )
+            legacy = self._write_json(tmp, "legacy.json", {"entries": [entry]})
+            self.assertEqual(dyndiff.load_trace_entries(v1), [entry])
+            self.assertEqual(dyndiff.load_trace_entries(legacy), [entry])
+
+            for name, bad in (
+                ("list.json", []),
+                ("future.json", {"schema_version": 99, "entries": []}),
+                ("bad_entries.json", {"entries": "nope"}),
+            ):
+                path = self._write_json(tmp, name, bad)
+                with self.assertRaises(dyndiff.DyndiffError):
+                    dyndiff.load_trace_entries(path)
 
 
 if __name__ == "__main__":
