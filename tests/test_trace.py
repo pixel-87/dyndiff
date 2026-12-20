@@ -281,13 +281,19 @@ class WhyTests(unittest.TestCase):
         db = "/nix/store/22222222222222222222222222222222-foo.drv"
         oa = "/nix/store/11111111111111111111111111111111-foo"
         ob = "/nix/store/22222222222222222222222222222222-foo"
+        other_a = "/nix/store/33333333333333333333333333333333-unrelated-old"
+        other_da = "/nix/store/33333333333333333333333333333333-unrelated-old.drv"
+        other_b = "/nix/store/44444444444444444444444444444444-unrelated-new"
+        other_db = "/nix/store/44444444444444444444444444444444-unrelated-new.drv"
         report = dyndiff.analyze_why(
             self.FakeWhyNix({}),
-            [{"drv": da, "out": oa}],
-            [{"drv": db, "out": ob}],
+            [{"drv": da, "out": oa}, {"drv": other_da, "out": other_a}],
+            [{"drv": db, "out": ob}, {"drv": other_db, "out": other_b}],
             target="foo",
         )
         self.assertTrue(report.pairs[0].missing)
+        self.assertEqual(report.unpaired_added, {})
+        self.assertEqual(report.unpaired_removed, {})
         self.assertIn("missing from store", dyndiff.render_why(report, detailed=True))
         j = dyndiff.why_to_json(report)
         self.assertEqual(len(j["pairs"]), 1)

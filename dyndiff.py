@@ -558,16 +558,22 @@ def analyze_why(
     for out, drv in sorted(d.added.items()):
         add_by_name.setdefault(store_name(out), []).append((out, drv))
 
-    common_names = sorted(rem_by_name.keys() & add_by_name.keys())
-    if target:
-        needle = target.lower()
-        common_names = [
-            n
-            for n in common_names
-            if needle in n.lower()
-            or any(needle in store_name(drv).lower() for _, drv in rem_by_name[n])
-            or any(needle in store_name(drv).lower() for _, drv in add_by_name[n])
-        ]
+    needle = target.lower() if target else None
+
+    def _matches(name: str, drv: str) -> bool:
+        return (
+            needle is None
+            or needle in name.lower()
+            or needle in store_name(drv).lower()
+        )
+
+    common_names = [
+        n
+        for n in sorted(rem_by_name.keys() & add_by_name.keys())
+        if any(_matches(n, drv) for _, drv in rem_by_name[n])
+        or any(_matches(n, drv) for _, drv in add_by_name[n])
+    ]
+    common_set = set(common_names)
 
     to_fetch: list[str] = []
     for name in common_names:
@@ -584,13 +590,15 @@ def analyze_why(
     for name in sorted(rem_by_name.keys() | add_by_name.keys()):
         if name not in rem_by_name:
             for out_b, drv_b in add_by_name[name]:
-                unpaired_added[out_b] = drv_b
+                if _matches(name, drv_b):
+                    unpaired_added[out_b] = drv_b
             continue
         if name not in add_by_name:
             for out_a, drv_a in rem_by_name[name]:
-                unpaired_removed[out_a] = drv_a
+                if _matches(name, drv_a):
+                    unpaired_removed[out_a] = drv_a
             continue
-        if name not in common_names:
+        if name not in common_set:
             continue
 
         la = list(rem_by_name[name])
@@ -1312,12 +1320,8 @@ def why(
         entries_a = load_trace_entries(a)
         entries_b = load_trace_entries(b)
         report = analyze_why(nix, entries_a, entries_b, target=target)
-        has_diff = (
-            bool(report.pairs)
-            if target is not None
-            else bool(
-                report.pairs or report.unpaired_added or report.unpaired_removed
-            )
+        has_diff = bool(
+            report.pairs or report.unpaired_added or report.unpaired_removed
         )
         styled = False if as_json else use_color(color)
         _emit_diff(
