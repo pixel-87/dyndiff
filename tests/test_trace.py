@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from typer.testing import CliRunner
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import dyndiff  # noqa: E402
@@ -336,6 +338,36 @@ class TraceSchemaTests(unittest.TestCase):
                 path = self._write_json(tmp, name, bad)
                 with self.assertRaises(dyndiff.DyndiffError):
                     dyndiff.load_trace_entries(path)
+
+    def test_cli_exit_code_quiet_and_limit(self):
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self._write_json(
+                tmp,
+                "a.json",
+                {"entries": [{"drv": "/nix/store/a-foo.drv", "out": "/nix/store/1-foo"}]},
+            )
+            b = self._write_json(
+                tmp,
+                "b.json",
+                {"entries": [{"drv": "/nix/store/b-foo.drv", "out": "/nix/store/2-foo"}]},
+            )
+
+            same = runner.invoke(dyndiff.app, ["diff", a, a, "--exit-code", "-q"])
+            self.assertEqual(same.exit_code, 0)
+            self.assertEqual(same.output, "")
+
+            changed = runner.invoke(dyndiff.app, ["diff", a, b, "--exit-code", "-q"])
+            self.assertEqual(changed.exit_code, 1)
+            self.assertEqual(changed.output, "")
+
+            missing = runner.invoke(
+                dyndiff.app, ["diff", a, os.path.join(tmp, "nope.json"), "--exit-code"]
+            )
+            self.assertEqual(missing.exit_code, 2)
+
+            neg_limit = runner.invoke(dyndiff.app, ["diff", a, a, "--limit", "-1"])
+            self.assertEqual(neg_limit.exit_code, 2)
 
 
 if __name__ == "__main__":

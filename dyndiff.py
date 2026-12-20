@@ -11,7 +11,7 @@ import subprocess
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, TypeVar, cast
+from typing import Annotated, Any, Callable, Iterator, TypeVar, cast
 from urllib.parse import parse_qs, urlsplit
 
 import typer
@@ -884,13 +884,47 @@ def trace_diff_to_json(
 
 app = typer.Typer(add_completion=False)
 
+JsonOpt = Annotated[bool, typer.Option("--json", help="machine-readable output")]
+ShowAllOpt = Annotated[
+    bool, typer.Option("--all", help="list all entries without truncation")
+]
+ExitCodeOpt = Annotated[
+    bool,
+    typer.Option(
+        "--exit-code",
+        help="exit 1 if differences exist, 0 if identical, 2 on error",
+    ),
+]
+QuietOpt = Annotated[
+    bool, typer.Option("-q", "--quiet", help="suppress normal output")
+]
+TraceArgA = Annotated[
+    str, typer.Argument(help="--json output of an earlier `dyndiff trace`")
+]
+TraceArgB = Annotated[
+    str, typer.Argument(help="--json output of a later `dyndiff trace`")
+]
+
 
 @contextmanager
-def _cli_errors() -> Iterator[None]:
+def _cli_errors(error_code: int = 1) -> Iterator[None]:
     try:
         yield
     except DyndiffError as err:
         typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(error_code)
+
+
+def _emit_diff(
+    render: Callable[[], str],
+    *,
+    has_diff: bool,
+    quiet: bool,
+    exit_code: bool,
+) -> None:
+    if not quiet:
+        typer.echo(render())
+    if exit_code and has_diff:
         raise typer.Exit(1)
 
 
@@ -901,13 +935,17 @@ def callback():
 
 @app.command()
 def trace(
-    installable: str = typer.Argument(help="installable of a dynamic/CA build"),
-    as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
-    no_build: bool = typer.Option(
-        False,
-        "--no-build",
-        help="skip `nix build` and query existing build-trace entries directly",
-    ),
+    installable: Annotated[
+        str, typer.Argument(help="installable of a dynamic/CA build")
+    ],
+    as_json: JsonOpt = False,
+    no_build: Annotated[
+        bool,
+        typer.Option(
+            "--no-build",
+            help="skip `nix build` and query existing build-trace entries directly",
+        ),
+    ] = False,
 ):
     """Receipt for a dynamic build's realized graph, read from Nix's
     build-trace table. Save `--json` output to diff two builds later."""
@@ -932,65 +970,89 @@ def trace(
 
 @app.command()
 def diff(
-    a: str = typer.Argument(help="--json output of an earlier `dyndiff trace`"),
-    b: str = typer.Argument(help="--json output of a later `dyndiff trace`"),
-    as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
-    show_all: bool = typer.Option(
-        False, "--all", help="list all added/removed outputs without truncation"
-    ),
-    limit: int = typer.Option(
-        LIST_CAP, "--limit", help="max added/removed outputs to list"
-    ),
+    a: TraceArgA,
+    b: TraceArgB,
+    as_json: JsonOpt = False,
+    show_all: ShowAllOpt = False,
+    limit: Annotated[
+        int,
+        typer.Option("--limit", min=0, help="max added/removed outputs to list"),
+    ] = LIST_CAP,
+    exit_code: ExitCodeOpt = False,
+    quiet: QuietOpt = False,
 ):
     """What re-ran between two dynamic builds, from saved trace closures:
     carried = identical artifact (cache hit for B)."""
-    with _cli_errors():
+    with _cli_errors(error_code=2 if exit_code else 1):
         entries_a = load_trace_entries(a)
         entries_b = load_trace_entries(b)
         ca = trace_counts(entries_a)
         cb = trace_counts(entries_b)
         d = diff_traces(entries_a, entries_b)
-        if as_json:
-            typer.echo(json.dumps(trace_diff_to_json(ca, cb, d), indent=2))
-        else:
-            typer.echo(
-                render_trace_diff(ca, cb, d, limit=None if show_all else limit)
-            )
+        _emit_diff(
+            lambda: (
+                json.dumps(trace_diff_to_json(ca, cb, d), indent=2)
+                if as_json
+                else render_trace_diff(ca, cb, d, limit=None if show_all else limit)
+            ),
+            has_diff=bool(d.added or d.removed),
+            quiet=quiet,
+            exit_code=exit_code,
+        )
 
 
 @app.command()
 def why(
-    a: str = typer.Argument(help="--json output of an earlier `dyndiff trace`"),
-    b: str = typer.Argument(help="--json output of a later `dyndiff trace`"),
-    target: str | None = typer.Argument(
-        None, help="optional substring filter on output/drv name for detailed diffs"
-    ),
-    as_json: bool = typer.Option(False, "--json", help="machine-readable output"),
-    show_all: bool = typer.Option(
-        False, "--all", help="list all paired changed derivations without truncation"
-    ),
-    limit: int = typer.Option(
-        10, "--limit", help="max changed derivations to list when no filter is given"
-    ),
+    a: TraceArgA,
+    b: TraceArgB,
+    target: Annotated[
+        str | None,
+        typer.Argument(
+            help="optional substring filter on output/drv name for detailed diffs"
+        ),
+    ] = None,
+    as_json: JsonOpt = False,
+    show_all: ShowAllOpt = False,
+    limit: Annotated[
+        int,
+        typer.Option(
+            "--limit",
+            min=0,
+            help="max changed derivations to list when no filter is given",
+        ),
+    ] = 10,
+    exit_code: ExitCodeOpt = False,
+    quiet: QuietOpt = False,
 ):
     """Explain why derivations rebuilt between two saved `dyndiff trace --json`
     files by pairing changed outputs and diffing their .drvs (`nix-diff` for
     dynamic builds)."""
     nix = NixStore()
-    with _cli_errors():
+    with _cli_errors(error_code=2 if exit_code else 1):
         entries_a = load_trace_entries(a)
         entries_b = load_trace_entries(b)
         report = analyze_why(nix, entries_a, entries_b, target=target)
-        if as_json:
-            typer.echo(json.dumps(why_to_json(report), indent=2))
-        else:
-            typer.echo(
-                render_why(
+        has_diff = (
+            bool(report.pairs)
+            if target is not None
+            else bool(
+                report.pairs or report.unpaired_added or report.unpaired_removed
+            )
+        )
+        _emit_diff(
+            lambda: (
+                json.dumps(why_to_json(report), indent=2)
+                if as_json
+                else render_why(
                     report,
                     detailed=target is not None,
                     limit=None if show_all else limit,
                 )
-            )
+            ),
+            has_diff=has_diff,
+            quiet=quiet,
+            exit_code=exit_code,
+        )
 
 
 def main():
