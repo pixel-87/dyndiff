@@ -369,6 +369,38 @@ class TraceSchemaTests(unittest.TestCase):
             neg_limit = runner.invoke(dyndiff.app, ["diff", a, a, "--limit", "-1"])
             self.assertEqual(neg_limit.exit_code, 2)
 
+    def test_cli_color_modes_and_no_color(self):
+        runner = CliRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            a = self._write_json(
+                tmp,
+                "a.json",
+                {"entries": [{"drv": "/nix/store/a-foo.drv", "out": "/nix/store/1-foo"}]},
+            )
+            b = self._write_json(
+                tmp,
+                "b.json",
+                {"entries": [{"drv": "/nix/store/b-foo.drv", "out": "/nix/store/2-foo"}]},
+            )
+
+            always = runner.invoke(dyndiff.app, ["diff", a, b, "--color=always"])
+            self.assertEqual(always.exit_code, 0)
+            self.assertIn("\x1b[", always.output)
+
+            never = runner.invoke(dyndiff.app, ["diff", a, b, "--color=never"])
+            self.assertEqual(never.exit_code, 0)
+            self.assertNotIn("\x1b[", never.output)
+
+            as_json = runner.invoke(
+                dyndiff.app, ["diff", a, b, "--json", "--color=always"]
+            )
+            self.assertEqual(as_json.exit_code, 0)
+            self.assertNotIn("\x1b[", as_json.output)
+            json.loads(as_json.output)
+
+            with patch.dict(os.environ, {"NO_COLOR": "1", "FORCE_COLOR": "1"}):
+                self.assertFalse(dyndiff.use_color(dyndiff.ColorMode.auto))
+
 
 if __name__ == "__main__":
     unittest.main()

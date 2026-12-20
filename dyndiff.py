@@ -8,10 +8,12 @@ import json
 import os
 import re
 import subprocess
+import sys
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Annotated, Any, Callable, Iterator, TypeVar, cast
+from enum import Enum
+from typing import Annotated, Any, Callable, Iterator, TextIO, TypeVar, cast
 from urllib.parse import parse_qs, urlsplit
 
 import typer
@@ -19,6 +21,46 @@ import typer
 SCHEMA_VERSION = 1
 _T = TypeVar("_T")
 _VERSION_SPLIT_RE = re.compile(r"-(?=[0-9])")
+
+
+class ColorMode(str, Enum):
+    auto = "auto"
+    always = "always"
+    never = "never"
+
+
+def use_color(mode: ColorMode, stream: TextIO | None = None) -> bool:
+    """Resolve --color following no-color.org, FORCE_COLOR/CLICOLOR_FORCE, and TTY."""
+    if mode is ColorMode.always:
+        return True
+    if mode is ColorMode.never:
+        return False
+    if os.environ.get("NO_COLOR"):
+        return False
+    force = os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE")
+    if force and force != "0":
+        return True
+    if os.environ.get("TERM") == "dumb":
+        return False
+    target = sys.stdout if stream is None else stream
+    return bool(getattr(target, "isatty", lambda: False)())
+
+
+class _Painter:
+    def __init__(self, enabled: bool = False) -> None:
+        self.enabled = enabled
+
+    def __call__(
+        self,
+        text: str,
+        *,
+        fg: str | None = None,
+        bold: bool = False,
+        dim: bool = False,
+    ) -> str:
+        if not self.enabled:
+            return text
+        return typer.style(text, fg=fg, bold=bold, dim=dim)
 
 
 class DyndiffError(Exception):
@@ -618,12 +660,14 @@ def render_why(
     report: WhyReport,
     detailed: bool = False,
     limit: int | None = 10,
+    color: bool = False,
 ) -> str:
+    paint = _Painter(color)
     n_pairs = len(report.pairs)
     n_missing = sum(1 for p in report.pairs if p.missing)
     n_cascaded = sum(1 for p in report.pairs if p.cascaded_only)
 
-    headline = f"{plural(n_pairs, 'paired changed drv')}"
+    headline = paint(plural(n_pairs, "paired changed drv"), bold=True)
     extras: list[str] = []
     if report.unpaired_added:
         extras.append(f"{len(report.unpaired_added)} unpaired added")
@@ -634,7 +678,7 @@ def render_why(
     if n_cascaded:
         extras.append(f"{n_cascaded} cascaded-only")
     if extras:
-        headline += " (" + ", ".join(extras) + ")"
+        headline += " " + paint("(" + ", ".join(extras) + ")", dim=True)
 
     lines: list[str] = [headline]
     if n_pairs == 0:
@@ -642,68 +686,130 @@ def render_why(
 
     if report.root_causes and not detailed:
         lines.append("")
-        lines.append("top root causes (non-cascaded):")
+        lines.append(paint("top root causes (non-cascaded):", bold=True))
         for label, count in report.root_causes[:10]:
-            lines.append(f"  {label}  ({plural(count, 'drv')})")
+            lines.append(
+                f"  {label}  " + paint(f"({plural(count, 'drv')})", dim=True)
+            )
         rest_causes = len(report.root_causes) - 10
         if rest_causes > 0:
-            lines.append(f"  … and {rest_causes} more")
+            lines.append(paint(f"  … and {rest_causes} more", dim=True))
 
     shown = report.pairs if (detailed or limit is None) else report.pairs[:limit]
     lines.append("")
-    lines.append("changed derivations:")
+    lines.append(paint("changed derivations:", bold=True))
     for p in shown:
-        lines.append(f"  {p.name}:")
+        lines.append(
+            "  " + paint(f"{p.name}:", bold=not p.cascaded_only, dim=p.cascaded_only)
+        )
         if p.same_drv:
             lines.append(
-                f"    non-deterministic: same drv {short(p.drv_a)} produced different output"
+                "    "
+                + paint(
+                    f"non-deterministic: same drv {short(p.drv_a)} produced different output",
+                    fg=typer.colors.YELLOW,
+                    bold=True,
+                )
             )
             continue
         if p.missing:
-            lines.append("    derivation missing from store (GC'd)")
+            lines.append(paint("    derivation missing from store (GC'd)", dim=True))
             continue
         if p.builder:
             lines.append(
-                f"    builder: {format_path_change(p.builder[0], p.builder[1])}"
+                "    "
+                + paint("builder:", fg=typer.colors.CYAN)
+                + f" {format_path_change(p.builder[0], p.builder[1])}"
             )
         if p.system:
-            lines.append(f"    system: {p.system[0]} → {p.system[1]}")
+            lines.append(
+                "    "
+                + paint("system:", fg=typer.colors.CYAN)
+                + f" {p.system[0]} → {p.system[1]}"
+            )
         for ic in p.inputs:
             tag = " (cascaded)" if ic.cascaded else ""
-            lines.append(f"    {ic.kind}{tag}: {ic.label}")
+            raw = f"{ic.kind}{tag}: {ic.label}"
+            if ic.cascaded:
+                lines.append("    " + paint(raw, dim=True))
+            else:
+                fg = {
+                    "added": typer.colors.GREEN,
+                    "removed": typer.colors.RED,
+                    "changed": typer.colors.YELLOW,
+                }.get(ic.change)
+                lines.append("    " + paint(raw, fg=fg))
         if p.env:
             if detailed:
                 for k, va, vb in p.env:
                     if va is None:
-                        lines.append(f"    env +{k}={compact_value(vb or '')}")
+                        lines.append(
+                            "    "
+                            + paint(
+                                f"env +{k}={compact_value(vb or '')}",
+                                fg=typer.colors.GREEN,
+                            )
+                        )
                     elif vb is None:
-                        lines.append(f"    env -{k}={compact_value(va)}")
+                        lines.append(
+                            "    "
+                            + paint(
+                                f"env -{k}={compact_value(va)}",
+                                fg=typer.colors.RED,
+                            )
+                        )
                     else:
                         lines.append(
-                            f"    env {k}: {compact_value(va)} → {compact_value(vb)}"
+                            "    "
+                            + paint(f"env {k}:", fg=typer.colors.CYAN)
+                            + f" {compact_value(va)} → {compact_value(vb)}"
                         )
             else:
                 keys = ", ".join(k for k, _, _ in p.env[:8])
                 extra_env = len(p.env) - 8
                 suffix = f" (+{extra_env} more)" if extra_env > 0 else ""
-                lines.append(f"    env: {keys}{suffix}")
+                lines.append(
+                    "    "
+                    + paint("env:", fg=typer.colors.CYAN)
+                    + f" {keys}{suffix}"
+                )
         if p.args:
             if detailed:
                 for kind, va, vb in p.args:
                     if kind == "changed":
                         lines.append(
-                            f"    arg: {compact_value(va or '')} → {compact_value(vb or '')}"
+                            "    "
+                            + paint("arg:", fg=typer.colors.CYAN)
+                            + f" {compact_value(va or '')} → {compact_value(vb or '')}"
                         )
                     elif kind == "removed":
-                        lines.append(f"    arg -: {compact_value(va or '')}")
+                        lines.append(
+                            "    "
+                            + paint(
+                                f"arg -: {compact_value(va or '')}",
+                                fg=typer.colors.RED,
+                            )
+                        )
                     else:
-                        lines.append(f"    arg +: {compact_value(vb or '')}")
+                        lines.append(
+                            "    "
+                            + paint(
+                                f"arg +: {compact_value(vb or '')}",
+                                fg=typer.colors.GREEN,
+                            )
+                        )
             else:
-                lines.append(f"    args: {plural(len(p.args), 'diff')}")
+                lines.append(
+                    "    "
+                    + paint("args:", fg=typer.colors.CYAN)
+                    + f" {plural(len(p.args), 'diff')}"
+                )
 
     rest = len(report.pairs) - len(shown)
     if rest > 0:
-        lines.append(f"  … and {rest} more (pass a name filter or --all)")
+        lines.append(
+            paint(f"  … and {rest} more (pass a name filter or --all)", dim=True)
+        )
     return "\n".join(lines)
 
 
@@ -766,11 +872,22 @@ def trace_empty_warning(
     )
 
 
-def render_trace_receipt(r: TraceReceipt) -> str:
+def render_trace_receipt(r: TraceReceipt, color: bool = False) -> str:
+    paint = _Painter(color)
     return (
-        f"{plural(r.drvs, 'drv')} → {plural(r.outputs, 'output')} — "
-        + f"{r.built} built locally, "
-        + f"{r.substituted} substituted"
+        paint(f"{plural(r.drvs, 'drv')} → {plural(r.outputs, 'output')}", bold=True)
+        + " — "
+        + paint(
+            f"{r.built} built locally",
+            fg=typer.colors.YELLOW if r.built else None,
+            dim=not r.built,
+        )
+        + ", "
+        + paint(
+            f"{r.substituted} substituted",
+            fg=typer.colors.GREEN if r.substituted else None,
+            dim=not r.substituted,
+        )
     )
 
 
@@ -841,28 +958,49 @@ def render_trace_counts(c: TraceCounts) -> str:
 
 
 def render_trace_diff(
-    a: TraceCounts, b: TraceCounts, d: TraceDiff, limit: int | None = LIST_CAP
+    a: TraceCounts,
+    b: TraceCounts,
+    d: TraceDiff,
+    limit: int | None = LIST_CAP,
+    color: bool = False,
 ) -> str:
+    paint = _Painter(color)
     lines: list[str] = [
-        "A: " + render_trace_counts(a),
-        "B: " + render_trace_counts(b),
+        paint("A:", bold=True) + " " + render_trace_counts(a),
+        paint("B:", bold=True) + " " + render_trace_counts(b),
         "",
-        f"{plural(len(d.added), 'added output')}, "
-        + f"{plural(len(d.removed), 'removed output')}, "
-        + f"{d.carried} carried over",
+        paint(
+            plural(len(d.added), "added output"),
+            fg=typer.colors.GREEN if d.added else None,
+        )
+        + ", "
+        + paint(
+            plural(len(d.removed), "removed output"),
+            fg=typer.colors.RED if d.removed else None,
+        )
+        + ", "
+        + paint(f"{d.carried} carried over", dim=True),
     ]
-    for title, entries in (("added", d.added), ("removed", d.removed)):
+    for title, entries, fg in (
+        ("added", d.added, typer.colors.GREEN),
+        ("removed", d.removed, typer.colors.RED),
+    ):
         if not entries:
             continue
         lines.append("")
-        lines.append(title + ":")
+        lines.append(paint(title + ":", fg=fg, bold=True))
         paths = sorted(entries)
         shown = paths if limit is None else paths[:limit]
         for out in shown:
-            lines.append(f"  {short(out)}  [{short(entries[out])}]")
+            lines.append(
+                "  "
+                + paint(short(out), fg=fg)
+                + "  "
+                + paint(f"[{short(entries[out])}]", dim=True)
+            )
         rest = len(paths) - len(shown)
         if rest > 0:
-            lines.append(f"  … and {rest} more")
+            lines.append(paint(f"  … and {rest} more", dim=True))
     return "\n".join(lines)
 
 
@@ -898,6 +1036,10 @@ ExitCodeOpt = Annotated[
 QuietOpt = Annotated[
     bool, typer.Option("-q", "--quiet", help="suppress normal output")
 ]
+ColorOpt = Annotated[
+    ColorMode,
+    typer.Option("--color", help="when to colorize output (auto, always, never)"),
+]
 TraceArgA = Annotated[
     str, typer.Argument(help="--json output of an earlier `dyndiff trace`")
 ]
@@ -907,11 +1049,19 @@ TraceArgB = Annotated[
 
 
 @contextmanager
-def _cli_errors(error_code: int = 1) -> Iterator[None]:
+def _cli_errors(
+    error_code: int = 1, color_mode: ColorMode = ColorMode.auto
+) -> Iterator[None]:
     try:
         yield
     except DyndiffError as err:
-        typer.secho(f"error: {err}", fg=typer.colors.RED, err=True)
+        styled = use_color(color_mode, sys.stderr)
+        typer.secho(
+            f"error: {err}",
+            fg=typer.colors.RED if styled else None,
+            err=True,
+            color=styled,
+        )
         raise typer.Exit(error_code)
 
 
@@ -921,9 +1071,10 @@ def _emit_diff(
     has_diff: bool,
     quiet: bool,
     exit_code: bool,
+    styled: bool,
 ) -> None:
     if not quiet:
-        typer.echo(render())
+        typer.echo(render(), color=styled)
     if exit_code and has_diff:
         raise typer.Exit(1)
 
@@ -946,11 +1097,12 @@ def trace(
             help="skip `nix build` and query existing build-trace entries directly",
         ),
     ] = False,
+    color: ColorOpt = ColorMode.auto,
 ):
     """Receipt for a dynamic build's realized graph, read from Nix's
     build-trace table. Save `--json` output to diff two builds later."""
     nix = NixStore()
-    with _cli_errors():
+    with _cli_errors(color_mode=color):
         result = None if no_build else nix.build_installable(installable)
         entries = nix.trace_closure(installable)
         r = trace_receipt(nix, entries)
@@ -960,12 +1112,20 @@ def trace(
                 json.dumps(
                     trace_to_json(installable, result, entries, r, warn),
                     indent=2,
-                )
+                ),
+                color=False,
             )
         else:
-            typer.echo(render_trace_receipt(r))
+            styled = use_color(color)
+            typer.echo(render_trace_receipt(r, color=styled), color=styled)
             if warn:
-                typer.secho(f"warning: {warn}", fg=typer.colors.YELLOW, err=True)
+                err_styled = use_color(color, sys.stderr)
+                typer.secho(
+                    f"warning: {warn}",
+                    fg=typer.colors.YELLOW if err_styled else None,
+                    err=True,
+                    color=err_styled,
+                )
 
 
 @app.command()
@@ -980,24 +1140,29 @@ def diff(
     ] = LIST_CAP,
     exit_code: ExitCodeOpt = False,
     quiet: QuietOpt = False,
+    color: ColorOpt = ColorMode.auto,
 ):
     """What re-ran between two dynamic builds, from saved trace closures:
     carried = identical artifact (cache hit for B)."""
-    with _cli_errors(error_code=2 if exit_code else 1):
+    with _cli_errors(error_code=2 if exit_code else 1, color_mode=color):
         entries_a = load_trace_entries(a)
         entries_b = load_trace_entries(b)
         ca = trace_counts(entries_a)
         cb = trace_counts(entries_b)
         d = diff_traces(entries_a, entries_b)
+        styled = False if as_json else use_color(color)
         _emit_diff(
             lambda: (
                 json.dumps(trace_diff_to_json(ca, cb, d), indent=2)
                 if as_json
-                else render_trace_diff(ca, cb, d, limit=None if show_all else limit)
+                else render_trace_diff(
+                    ca, cb, d, limit=None if show_all else limit, color=styled
+                )
             ),
             has_diff=bool(d.added or d.removed),
             quiet=quiet,
             exit_code=exit_code,
+            styled=styled,
         )
 
 
@@ -1023,12 +1188,13 @@ def why(
     ] = 10,
     exit_code: ExitCodeOpt = False,
     quiet: QuietOpt = False,
+    color: ColorOpt = ColorMode.auto,
 ):
     """Explain why derivations rebuilt between two saved `dyndiff trace --json`
     files by pairing changed outputs and diffing their .drvs (`nix-diff` for
     dynamic builds)."""
     nix = NixStore()
-    with _cli_errors(error_code=2 if exit_code else 1):
+    with _cli_errors(error_code=2 if exit_code else 1, color_mode=color):
         entries_a = load_trace_entries(a)
         entries_b = load_trace_entries(b)
         report = analyze_why(nix, entries_a, entries_b, target=target)
@@ -1039,6 +1205,7 @@ def why(
                 report.pairs or report.unpaired_added or report.unpaired_removed
             )
         )
+        styled = False if as_json else use_color(color)
         _emit_diff(
             lambda: (
                 json.dumps(why_to_json(report), indent=2)
@@ -1047,11 +1214,13 @@ def why(
                     report,
                     detailed=target is not None,
                     limit=None if show_all else limit,
+                    color=styled,
                 )
             ),
             has_diff=has_diff,
             quiet=quiet,
             exit_code=exit_code,
+            styled=styled,
         )
 
 
