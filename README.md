@@ -47,12 +47,11 @@ $ dyndiff why before.json after.json
 163 paired changed drvs
 
 top root causes (non-cascaded):
-  inputSrc: + rustc-wrapper-1.97.1  (161 drvs)
-  inputSrc: - rustc-wrapper-1.98.1  (161 drvs)
+  inputSrc: rustc-wrapper (1.98.1 → 1.97.1)  (161 drvs)
   inputSrc: gcc-wrapper-15.3.0 (z4c6k0mr… → l5qkpzsr…)  (161 drvs)
   env PATH  (160 drvs)
   env RUSTC  (160 drvs)
-  builder: rustc-wrapper-1.98.1/bin/rustc → rustc-wrapper-1.97.1/bin/rustc  (138 drvs)
+  builder: rustc-wrapper/bin/rustc (1.98.1 → 1.97.1)  (138 drvs)
 ```
 
 Filtering to a single crate:
@@ -63,11 +62,10 @@ $ dyndiff why before.json after.json addr2line
 
 changed derivations:
   addr2line-0.25.1:
-    builder: rustc-wrapper-1.98.1/bin/rustc → rustc-wrapper-1.97.1/bin/rustc
+    builder: rustc-wrapper/bin/rustc (1.98.1 → 1.97.1)
     inputSrc: gcc-wrapper-15.3.0 (z4c6k0mr… → l5qkpzsr…)
     inputSrc (cascaded): gimli-0.32.3 (zfrr06ir… → zvl7g3mw…)
-    inputSrc: + rustc-wrapper-1.97.1
-    inputSrc: - rustc-wrapper-1.98.1
+    inputSrc: rustc-wrapper (1.98.1 → 1.97.1)
     env PATH: vy0xilif…-rustc-wrapper-1.98.1/bin → gf0kxr00…-rustc-wrapper-1.97.1/bin
     env RUSTC: vy0xilif…-rustc-wrapper-1.98.1/bin/rustc → gf0kxr00…-rustc-wrapper-1.97.1/bin/rustc
     arg: metadata=08a89de26789ab48 → metadata=97d50d8982f3c8a5
@@ -76,14 +74,11 @@ changed derivations:
 
 ## Commands
 
-- **`dyndiff trace <installable> [--json] [--no-build]`**  
-  Builds the installable (streaming Nix stderr live; or skips building with `--no-build`), queries `nix store build-trace info`, and prints a receipt (`drvs → outputs`, built locally vs substituted).
+- **`dyndiff trace <installable>`** — build and capture a build-trace receipt (`--json` to save for diffing).
+- **`dyndiff diff <A.json> <B.json>`** — compare two saved traces by output identity (carried vs added/removed).
+- **`dyndiff why <A.json> <B.json> [target]`** — explain why derivations rebuilt, rolling up root causes vs cascaded rebuilds.
 
-- **`dyndiff diff <A.json> <B.json> [--json] [--all] [--limit N]`**  
-  Compares two saved `dyndiff trace --json` files by output identity, listing carried-over cache hits and added/removed outputs.
-
-- **`dyndiff why <A.json> <B.json> [target] [--json] [--all] [--limit N]`**  
-  Explains why derivations changed between two saved traces: rolls up top non-cascaded root causes, flags non-deterministic rebuilds (same `.drv`, different CA output), handles GC'd `.drv`s gracefully, and prints full env/arg diffs when filtered by `target`.
+See [docs/cli.md](docs/cli.md) (or `dyndiff --help`) for the full flag reference, CI exit codes, color behavior, and trace JSON schema.
 
 ## Requirements & Setup
 

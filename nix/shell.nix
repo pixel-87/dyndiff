@@ -1,8 +1,6 @@
 {
   python3,
-  graphviz,
-  just,
-  mkShellNoCC,
+  pkgs,
 }:
 let
   python = python3.withPackages (ps: [
@@ -10,10 +8,10 @@ let
     ps.pytest
   ]);
 in
-mkShellNoCC {
-  packages = [
+pkgs.mkShellNoCC {
+  packages = with pkgs; [
+    ruff
     python
-    graphviz
     just
   ];
 }
