@@ -307,6 +307,22 @@ class InputChange:
 
 
 @dataclass
+class EnvChange:
+    key: str
+    a: str | None
+    b: str | None
+    cascaded: bool = False
+
+
+@dataclass
+class ArgChange:
+    change: str  # "changed" | "added" | "removed"
+    a: str | None
+    b: str | None
+    cascaded: bool = False
+
+
+@dataclass
 class DrvWhy:
     name: str
     outputs: list[str]
@@ -317,8 +333,8 @@ class DrvWhy:
     builder: tuple[str, str] | None = None
     system: tuple[str, str] | None = None
     inputs: list[InputChange] = field(default_factory=list)
-    env: list[tuple[str, str | None, str | None]] = field(default_factory=list)
-    args: list[tuple[str, str | None, str | None]] = field(default_factory=list)
+    env: list[EnvChange] = field(default_factory=list)
+    args: list[ArgChange] = field(default_factory=list)
 
     @property
     def has_root_cause(self) -> bool:
@@ -328,8 +344,8 @@ class DrvWhy:
             self.builder
             or self.system
             or any(not ic.cascaded for ic in self.inputs)
-            or self.env
-            or self.args
+            or any(not ec.cascaded for ec in self.env)
+            or any(not ac.cascaded for ac in self.args)
         )
 
     @property
@@ -339,10 +355,10 @@ class DrvWhy:
             and not self.missing
             and not self.builder
             and not self.system
-            and not self.env
-            and not self.args
-            and bool(self.inputs)
+            and (bool(self.inputs) or bool(self.env) or bool(self.args))
             and all(ic.cascaded for ic in self.inputs)
+            and all(ec.cascaded for ec in self.env)
+            and all(ac.cascaded for ac in self.args)
         )
 
 
@@ -430,27 +446,74 @@ def _pair_store_sets(
     return changes
 
 
+def _build_cascaded_subst(
+    inputs: list[InputChange],
+    rem_outs_by_drv: dict[str, list[str]],
+    add_outs_by_drv: dict[str, list[str]],
+) -> Callable[[str], str] | None:
+    """Return a single-pass replacer mapping cascaded input store paths from A -> B."""
+    mapping: dict[str, str] = {}
+    for ic in inputs:
+        if not (ic.cascaded and ic.a and ic.b):
+            continue
+        mapping[ic.a] = ic.b
+        if ic.kind == "inputDrv":
+            outs_a = rem_outs_by_drv.get(ic.a, [])
+            outs_b = add_outs_by_drv.get(ic.b, [])
+            matched, _, _ = _pair_by_key(outs_a, outs_b, store_name)
+            for oa, ob in matched:
+                mapping[oa] = ob
+    if not mapping:
+        return None
+    pattern = re.compile(
+        "|".join(re.escape(k) for k in sorted(mapping, key=len, reverse=True))
+    )
+    return lambda s: pattern.sub(lambda m: mapping[m.group(0)], s)
+
+
+def _is_cascaded_value_change(
+    va: str | None, vb: str | None, subst: Callable[[str], str] | None
+) -> bool:
+    return subst is not None and va is not None and vb is not None and subst(va) == vb
+
+
 def _diff_args(
-    args_a: list[str], args_b: list[str]
-) -> list[tuple[str, str | None, str | None]]:
-    diffs: list[tuple[str, str | None, str | None]] = []
+    args_a: list[str],
+    args_b: list[str],
+    subst: Callable[[str], str] | None = None,
+) -> list[ArgChange]:
+    diffs: list[ArgChange] = []
     sm = difflib.SequenceMatcher(None, args_a, args_b)
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag == "equal":
             continue
         if tag == "replace" and (i2 - i1) == (j2 - j1):
             for a_item, b_item in zip(args_a[i1:i2], args_b[j1:j2]):
-                diffs.append(("changed", a_item, b_item))
+                diffs.append(
+                    ArgChange(
+                        "changed",
+                        a_item,
+                        b_item,
+                        cascaded=_is_cascaded_value_change(a_item, b_item, subst),
+                    )
+                )
         elif tag == "replace":
+            a_joined = " ".join(args_a[i1:i2])
+            b_joined = " ".join(args_b[j1:j2])
             diffs.append(
-                ("changed", " ".join(args_a[i1:i2]), " ".join(args_b[j1:j2]))
+                ArgChange(
+                    "changed",
+                    a_joined,
+                    b_joined,
+                    cascaded=_is_cascaded_value_change(a_joined, b_joined, subst),
+                )
             )
         elif tag == "delete":
             for a_item in args_a[i1:i2]:
-                diffs.append(("removed", a_item, None))
+                diffs.append(ArgChange("removed", a_item, None))
         elif tag == "insert":
             for b_item in args_b[j1:j2]:
-                diffs.append(("added", None, b_item))
+                diffs.append(ArgChange("added", None, b_item))
     return diffs
 
 
@@ -567,6 +630,13 @@ def analyze_why(
         else:
             grouped[key][1].append(out_b)
 
+    rem_outs_by_drv: dict[str, list[str]] = {}
+    add_outs_by_drv: dict[str, list[str]] = {}
+    for out, drv in sorted(d.removed.items()):
+        rem_outs_by_drv.setdefault(drv, []).append(out)
+    for out, drv in sorted(d.added.items()):
+        add_outs_by_drv.setdefault(drv, []).append(out)
+
     pairs: list[DrvWhy] = []
     cause_counts: Counter[str] = Counter()
 
@@ -632,18 +702,24 @@ def analyze_why(
             if not ic.cascaded:
                 cause_counts[f"{ic.kind}: {ic.label}"] += 1
 
+        subst = _build_cascaded_subst(
+            item.inputs, rem_outs_by_drv, add_outs_by_drv
+        )
+
         env_a = cast(dict[str, str], sa.get("env", {}))
         env_b = cast(dict[str, str], sb.get("env", {}))
         for key in sorted(env_a.keys() | env_b.keys()):
             va, vb = env_a.get(key), env_b.get(key)
             if va != vb:
-                item.env.append((key, va, vb))
-                cause_counts[f"env {key}"] += 1
+                cascaded = _is_cascaded_value_change(va, vb, subst)
+                item.env.append(EnvChange(key, va, vb, cascaded=cascaded))
+                if not cascaded:
+                    cause_counts[f"env {key}"] += 1
 
         args_a = cast(list[str], sa.get("args", []))
         args_b = cast(list[str], sb.get("args", []))
         if args_a != args_b:
-            item.args = _diff_args(args_a, args_b)
+            item.args = _diff_args(args_a, args_b, subst=subst)
 
         pairs.append(item)
 
@@ -654,6 +730,12 @@ def analyze_why(
         unpaired_removed=unpaired_removed,
         root_causes=root_causes,
     )
+
+
+def _format_key_preview(keys: list[str], cap: int = 8) -> str:
+    extra = len(keys) - cap
+    suffix = f" (+{extra} more)" if extra > 0 else ""
+    return ", ".join(keys[:cap]) + suffix
 
 
 def render_why(
@@ -741,52 +823,76 @@ def render_why(
                 lines.append("    " + paint(raw, fg=fg))
         if p.env:
             if detailed:
-                for k, va, vb in p.env:
-                    if va is None:
+                for ec in p.env:
+                    if ec.a is None:
                         lines.append(
                             "    "
                             + paint(
-                                f"env +{k}={compact_value(vb or '')}",
+                                f"env +{ec.key}={compact_value(ec.b or '')}",
                                 fg=typer.colors.GREEN,
                             )
                         )
-                    elif vb is None:
+                    elif ec.b is None:
                         lines.append(
                             "    "
                             + paint(
-                                f"env -{k}={compact_value(va)}",
+                                f"env -{ec.key}={compact_value(ec.a)}",
                                 fg=typer.colors.RED,
+                            )
+                        )
+                    elif ec.cascaded:
+                        lines.append(
+                            "    "
+                            + paint(
+                                f"env {ec.key} (cascaded): {compact_value(ec.a)} → {compact_value(ec.b)}",
+                                dim=True,
                             )
                         )
                     else:
                         lines.append(
                             "    "
-                            + paint(f"env {k}:", fg=typer.colors.CYAN)
-                            + f" {compact_value(va)} → {compact_value(vb)}"
+                            + paint(f"env {ec.key}:", fg=typer.colors.CYAN)
+                            + f" {compact_value(ec.a)} → {compact_value(ec.b)}"
                         )
             else:
-                keys = ", ".join(k for k, _, _ in p.env[:8])
-                extra_env = len(p.env) - 8
-                suffix = f" (+{extra_env} more)" if extra_env > 0 else ""
-                lines.append(
-                    "    "
-                    + paint("env:", fg=typer.colors.CYAN)
-                    + f" {keys}{suffix}"
-                )
+                direct_env = [ec.key for ec in p.env if not ec.cascaded]
+                casc_env = [ec.key for ec in p.env if ec.cascaded]
+                if direct_env:
+                    lines.append(
+                        "    "
+                        + paint("env:", fg=typer.colors.CYAN)
+                        + f" {_format_key_preview(direct_env)}"
+                    )
+                if casc_env:
+                    lines.append(
+                        "    "
+                        + paint(
+                            f"env (cascaded): {_format_key_preview(casc_env)}",
+                            dim=True,
+                        )
+                    )
         if p.args:
             if detailed:
-                for kind, va, vb in p.args:
-                    if kind == "changed":
+                for ac in p.args:
+                    if ac.change == "changed" and ac.cascaded:
+                        lines.append(
+                            "    "
+                            + paint(
+                                f"arg (cascaded): {compact_value(ac.a or '')} → {compact_value(ac.b or '')}",
+                                dim=True,
+                            )
+                        )
+                    elif ac.change == "changed":
                         lines.append(
                             "    "
                             + paint("arg:", fg=typer.colors.CYAN)
-                            + f" {compact_value(va or '')} → {compact_value(vb or '')}"
+                            + f" {compact_value(ac.a or '')} → {compact_value(ac.b or '')}"
                         )
-                    elif kind == "removed":
+                    elif ac.change == "removed":
                         lines.append(
                             "    "
                             + paint(
-                                f"arg -: {compact_value(va or '')}",
+                                f"arg -: {compact_value(ac.a or '')}",
                                 fg=typer.colors.RED,
                             )
                         )
@@ -794,16 +900,28 @@ def render_why(
                         lines.append(
                             "    "
                             + paint(
-                                f"arg +: {compact_value(vb or '')}",
+                                f"arg +: {compact_value(ac.b or '')}",
                                 fg=typer.colors.GREEN,
                             )
                         )
             else:
-                lines.append(
-                    "    "
-                    + paint("args:", fg=typer.colors.CYAN)
-                    + f" {plural(len(p.args), 'diff')}"
-                )
+                n_direct = sum(1 for ac in p.args if not ac.cascaded)
+                n_casc = len(p.args) - n_direct
+                if n_direct == 0:
+                    lines.append(
+                        "    "
+                        + paint(
+                            f"args (cascaded): {plural(n_casc, 'diff')}",
+                            dim=True,
+                        )
+                    )
+                else:
+                    note = f" ({n_casc} cascaded)" if n_casc else ""
+                    lines.append(
+                        "    "
+                        + paint("args:", fg=typer.colors.CYAN)
+                        + f" {plural(n_direct, 'diff')}{note}"
+                    )
 
     rest = len(report.pairs) - len(shown)
     if rest > 0:
@@ -831,12 +949,8 @@ def why_to_json(report: WhyReport) -> dict[str, object]:
                 "builder": list(p.builder) if p.builder else None,
                 "system": list(p.system) if p.system else None,
                 "inputs": [vars(ic) for ic in p.inputs],
-                "env": [
-                    {"key": k, "a": va, "b": vb} for k, va, vb in p.env
-                ],
-                "args": [
-                    {"change": c, "a": va, "b": vb} for c, va, vb in p.args
-                ],
+                "env": [vars(ec) for ec in p.env],
+                "args": [vars(ac) for ac in p.args],
             }
             for p in report.pairs
         ],

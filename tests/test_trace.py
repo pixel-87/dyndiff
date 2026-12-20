@@ -200,8 +200,18 @@ class WhyTests(unittest.TestCase):
             {
                 obj_da: self._drv(cc, srcs=[src_a]),
                 obj_db: self._drv(cc, srcs=[src_b]),
-                app_da: self._drv(cc, srcs=[obj_a]),
-                app_db: self._drv(cc, srcs=[obj_b]),
+                app_da: self._drv(
+                    cc,
+                    srcs=[obj_a],
+                    env={"OBJ": obj_a},
+                    args=[f"dep={obj_a}"],
+                ),
+                app_db: self._drv(
+                    cc,
+                    srcs=[obj_b],
+                    env={"OBJ": obj_b},
+                    args=[f"dep={obj_b}"],
+                ),
             }
         )
         entries_a = [{"drv": obj_da, "out": obj_a}, {"drv": app_da, "out": app_a}]
@@ -212,6 +222,7 @@ class WhyTests(unittest.TestCase):
         self.assertTrue(by_name["mem.o"].has_root_cause)
         self.assertFalse(by_name["mem.o"].cascaded_only)
         self.assertTrue(by_name["app"].cascaded_only)
+        self.assertFalse(by_name["app"].has_root_cause)
         self.assertEqual(
             report.root_causes,
             [("inputSrc: mem.c (aaaaaaaa… → bbbbbbbb…)", 1)],
@@ -220,6 +231,8 @@ class WhyTests(unittest.TestCase):
         rendered = dyndiff.render_why(report)
         self.assertIn("1 cascaded-only", rendered)
         self.assertIn("inputSrc (cascaded): mem.o", rendered)
+        self.assertIn("env (cascaded): OBJ", rendered)
+        self.assertIn("args (cascaded): 1 diff", rendered)
 
     def test_multi_instance_name_pairs_by_builder_shape(self):
         # Two drvs share the same output name (env-wrap vs rustc) with reversed
