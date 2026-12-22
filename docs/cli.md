@@ -38,7 +38,7 @@ Compares two saved `dyndiff trace --json` files by output identity, showing carr
 ### `dyndiff why`
 
 ```bash
-dyndiff why <A.json> <B.json> [target] [--json] [--all] [--limit N] [--exit-code] [-q|--quiet] [--color auto|always|never]
+dyndiff why <A.json> <B.json> [target] [--json] [--all] [-v|--verbose] [--limit N] [--exit-code] [-q|--quiet] [--color auto|always|never]
 ```
 
 Explains why derivations rebuilt between two saved traces: pairs changed outputs and version-bumped inputs, rolls up top non-cascaded root causes, flags non-deterministic rebuilds (same `.drv`, different CA output), and handles GC'd `.drv`s gracefully.
@@ -48,6 +48,7 @@ Explains why derivations rebuilt between two saved traces: pairs changed outputs
 | `[target]` | Optional substring filter on output/drv name; enables full env & arg diffs. |
 | `--json` | Machine-readable JSON output. |
 | `--all` | List all paired changed derivations without truncation. |
+| `-v`, `--verbose` | Expand full env & arg diffs for each listed derivation (even without `target`). |
 | `--limit <N>` | Max changed derivations to list when no `target` is given (default: `10`, must be `>= 0`). |
 | `--exit-code` | Exit `1` if differences exist, `0` if identical, `2` on error. |
 | `-q`, `--quiet` | Suppress normal output (useful with `--exit-code` in scripts/CI). |

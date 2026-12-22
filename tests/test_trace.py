@@ -261,6 +261,7 @@ class WhyTests(unittest.TestCase):
         self.assertIn("inputSrc (cascaded): mem.o", rendered)
         self.assertIn("env (cascaded): OBJ", rendered)
         self.assertIn("args (cascaded): 1 diff", rendered)
+        self.assertIn("-v/--verbose", rendered)
 
     def test_multi_instance_name_pairs_by_builder_shape(self):
         # Two drvs share the same output name (env-wrap vs rustc) with reversed

@@ -931,7 +931,7 @@ def render_why(
         if rest_causes > 0:
             lines.append(paint(f"  … and {rest_causes} more", dim=True))
 
-    shown = report.pairs if (detailed or limit is None) else report.pairs[:limit]
+    shown = report.pairs if limit is None else report.pairs[:limit]
     lines.append("")
     lines.append(paint("changed derivations:", bold=True))
     for p in shown:
@@ -1084,6 +1084,14 @@ def render_why(
     if rest > 0:
         lines.append(
             paint(f"  … and {rest} more (pass a name filter or --all)", dim=True)
+        )
+    if not detailed and any(p.env or p.args for p in shown):
+        lines.append("")
+        lines.append(
+            paint(
+                "hint: pass a name filter or -v/--verbose for full env/arg diffs",
+                dim=True,
+            )
         )
     return "\n".join(lines)
 
@@ -1472,6 +1480,12 @@ def why(
     ] = None,
     as_json: JsonOpt = False,
     show_all: ShowAllOpt = False,
+    verbose: Annotated[
+        bool,
+        typer.Option(
+            "-v", "--verbose", help="show full env and arg diffs for each drv"
+        ),
+    ] = False,
     limit: Annotated[
         int,
         typer.Option(
@@ -1502,8 +1516,8 @@ def why(
                 if as_json
                 else render_why(
                     report,
-                    detailed=target is not None,
-                    limit=None if show_all else limit,
+                    detailed=verbose or target is not None,
+                    limit=None if (show_all or target is not None) else limit,
                     color=styled,
                 )
             ),
