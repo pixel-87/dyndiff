@@ -1274,6 +1274,20 @@ def load_trace_entries(path: str) -> list[dict[str, str]]:
     return cast(list[dict[str, str]], entries)
 
 
+def resolve_trace_entries(
+    nix: NixStore, spec: str, *, build: bool = False
+) -> tuple[list[dict[str, str]], str | None]:
+    """Load trace entries from a saved JSON file, or query a live Nix installable."""
+    if os.path.isfile(spec):
+        return load_trace_entries(spec), None
+    if spec.endswith(".json"):
+        raise DyndiffError(f"trace file not found: {spec}")
+    if build:
+        nix.build_installable(spec)
+    entries = nix.trace_closure(spec)
+    return entries, trace_empty_warning(spec, entries)
+
+
 LIST_CAP = 20
 
 
@@ -1394,11 +1408,18 @@ ColorOpt = Annotated[
     ColorMode,
     typer.Option("--color", help="when to colorize output (auto, always, never)"),
 ]
+BuildOpt = Annotated[
+    bool,
+    typer.Option(
+        "--build",
+        help="build live installable arguments before querying build-trace",
+    ),
+]
 TraceArgA = Annotated[
-    str, typer.Argument(help="--json output of an earlier `dyndiff trace`")
+    str, typer.Argument(help="earlier trace JSON file or Nix installable")
 ]
 TraceArgB = Annotated[
-    str, typer.Argument(help="--json output of a later `dyndiff trace`")
+    str, typer.Argument(help="later trace JSON file or Nix installable")
 ]
 
 
@@ -1417,6 +1438,36 @@ def _cli_errors(
             color=styled,
         )
         raise typer.Exit(error_code)
+
+
+def _warn(msg: str | None, color_mode: ColorMode) -> None:
+    if not msg:
+        return
+    styled = use_color(color_mode, sys.stderr)
+    typer.secho(
+        f"warning: {msg}",
+        fg=typer.colors.YELLOW if styled else None,
+        err=True,
+        color=styled,
+    )
+
+
+def _resolve_pair(
+    nix: NixStore,
+    a: str,
+    b: str,
+    *,
+    build: bool,
+    quiet: bool,
+    as_json: bool,
+    color_mode: ColorMode,
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    entries_a, warn_a = resolve_trace_entries(nix, a, build=build)
+    entries_b, warn_b = resolve_trace_entries(nix, b, build=build)
+    if not quiet and not as_json:
+        _warn(warn_a, color_mode)
+        _warn(warn_b, color_mode)
+    return entries_a, entries_b
 
 
 def _emit_diff(
@@ -1444,6 +1495,14 @@ def trace(
         str, typer.Argument(help="installable of a dynamic/CA build")
     ],
     as_json: JsonOpt = False,
+    output: Annotated[
+        str | None,
+        typer.Option(
+            "-o",
+            "--output",
+            help="write trace JSON to FILE while still printing the receipt",
+        ),
+    ] = None,
     no_build: Annotated[
         bool,
         typer.Option(
@@ -1454,32 +1513,34 @@ def trace(
     color: ColorOpt = ColorMode.auto,
 ):
     """Receipt for a dynamic build's realized graph, read from Nix's
-    build-trace table. Save `--json` output to diff two builds later."""
+    build-trace table. Save with `-o <file>` or `--json` to diff later."""
     nix = NixStore()
     with _cli_errors(color_mode=color):
         result = None if no_build else nix.build_installable(installable)
         entries = nix.trace_closure(installable)
         r = trace_receipt(nix, entries)
         warn = trace_empty_warning(installable, entries)
-        if as_json:
-            typer.echo(
-                json.dumps(
-                    trace_to_json(installable, result, entries, r, warn),
-                    indent=2,
-                ),
-                color=False,
+        payload = (
+            json.dumps(
+                trace_to_json(installable, result, entries, r, warn), indent=2
             )
+            if (as_json or output is not None)
+            else None
+        )
+        if output is not None and payload is not None:
+            try:
+                with open(output, "w") as f:
+                    f.write(payload + "\n")
+            except OSError as err:
+                raise DyndiffError(
+                    f"cannot write trace file ({output}): {err}"
+                ) from err
+        if as_json and payload is not None:
+            typer.echo(payload, color=False)
         else:
             styled = use_color(color)
             typer.echo(render_trace_receipt(r, color=styled), color=styled)
-            if warn:
-                err_styled = use_color(color, sys.stderr)
-                typer.secho(
-                    f"warning: {warn}",
-                    fg=typer.colors.YELLOW if err_styled else None,
-                    err=True,
-                    color=err_styled,
-                )
+            _warn(warn, color)
 
 
 @app.command()
@@ -1492,15 +1553,24 @@ def diff(
         int,
         typer.Option("--limit", min=0, help="max added/removed outputs to list"),
     ] = LIST_CAP,
+    build: BuildOpt = False,
     exit_code: ExitCodeOpt = False,
     quiet: QuietOpt = False,
     color: ColorOpt = ColorMode.auto,
 ):
-    """What re-ran between two dynamic builds, from saved trace closures:
-    carried = identical artifact (cache hit for B)."""
+    """What re-ran between two dynamic builds (saved trace JSONs or live
+    installables): carried = identical artifact (cache hit for B)."""
+    nix = NixStore()
     with _cli_errors(error_code=2 if exit_code else 1, color_mode=color):
-        entries_a = load_trace_entries(a)
-        entries_b = load_trace_entries(b)
+        entries_a, entries_b = _resolve_pair(
+            nix,
+            a,
+            b,
+            build=build,
+            quiet=quiet,
+            as_json=as_json,
+            color_mode=color,
+        )
         ca = trace_counts(entries_a)
         cb = trace_counts(entries_b)
         d = diff_traces(entries_a, entries_b)
@@ -1546,17 +1616,25 @@ def why(
             help="max changed derivations to list when no filter is given",
         ),
     ] = 10,
+    build: BuildOpt = False,
     exit_code: ExitCodeOpt = False,
     quiet: QuietOpt = False,
     color: ColorOpt = ColorMode.auto,
 ):
-    """Explain why derivations rebuilt between two saved `dyndiff trace --json`
-    files by pairing changed outputs and diffing their .drvs (`nix-diff` for
-    dynamic builds)."""
+    """Explain why derivations rebuilt between two traces (saved JSONs or live
+    installables) by pairing changed outputs and diffing their .drvs (`nix-diff`
+    for dynamic builds)."""
     nix = NixStore()
     with _cli_errors(error_code=2 if exit_code else 1, color_mode=color):
-        entries_a = load_trace_entries(a)
-        entries_b = load_trace_entries(b)
+        entries_a, entries_b = _resolve_pair(
+            nix,
+            a,
+            b,
+            build=build,
+            quiet=quiet,
+            as_json=as_json,
+            color_mode=color,
+        )
         report = analyze_why(nix, entries_a, entries_b, target=target)
         has_diff = bool(
             report.pairs or report.unpaired_added or report.unpaired_removed

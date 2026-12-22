@@ -560,6 +560,45 @@ class TraceSchemaTests(unittest.TestCase):
             with patch.dict(os.environ, {"NO_COLOR": "1", "FORCE_COLOR": "1"}):
                 self.assertFalse(dyndiff.use_color(dyndiff.ColorMode.auto))
 
+    def test_trace_output_flag_and_live_installable_resolve(self):
+        runner = CliRunner()
+        entries = [
+            {
+                "drv": "/nix/store/a-foo.drv",
+                "output_name": "out",
+                "out": "/nix/store/1-foo",
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = os.path.join(tmp, "before.json")
+            with (
+                patch.object(dyndiff.NixStore, "build_installable", return_value="/nix/store/1-foo") as mock_build,
+                patch.object(dyndiff.NixStore, "trace_closure", return_value=entries),
+                patch.object(dyndiff.NixStore, "build_log", return_value=True),
+            ):
+                res = runner.invoke(dyndiff.app, ["trace", ".#pkg", "-o", saved])
+                self.assertEqual(res.exit_code, 0)
+                self.assertIn("1 drv → 1 output", res.output)
+                self.assertEqual(dyndiff.load_trace_entries(saved), entries)
+
+                # diff saved baseline vs live installable without building
+                mock_build.reset_mock()
+                res_diff = runner.invoke(dyndiff.app, ["diff", saved, ".#pkg"])
+                self.assertEqual(res_diff.exit_code, 0)
+                self.assertIn("1 carried over", res_diff.output)
+                mock_build.assert_not_called()
+
+                # --build triggers build_installable on live installable only
+                res_build = runner.invoke(
+                    dyndiff.app, ["diff", saved, ".#pkg", "--build"]
+                )
+                self.assertEqual(res_build.exit_code, 0)
+                mock_build.assert_called_once_with(".#pkg")
+
+            missing_json = os.path.join(tmp, "typo.json")
+            with self.assertRaises(dyndiff.DyndiffError):
+                dyndiff.resolve_trace_entries(dyndiff.NixStore(), missing_json)
+
 
 if __name__ == "__main__":
     unittest.main()

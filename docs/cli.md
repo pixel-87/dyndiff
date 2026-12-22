@@ -7,30 +7,32 @@ Run `dyndiff --help` or `dyndiff <command> --help` for built-in usage help.
 ### `dyndiff trace`
 
 ```bash
-dyndiff trace <installable> [--json] [--no-build] [--color auto|always|never]
+dyndiff trace <installable> [-o FILE] [--json] [--no-build] [--color auto|always|never]
 ```
 
 Builds `<installable>` (streaming Nix stderr live), queries `nix store build-trace info`, and prints a receipt (`drvs → outputs`, built locally vs substituted).
 
 | Option | Description |
 | --- | --- |
-| `--json` | Emit a saved trace JSON document (includes `schema_version`). |
+| `-o`, `--output <FILE>` | Write trace JSON to `FILE` while still printing the human receipt to stdout. |
+| `--json` | Print trace JSON to stdout (includes `schema_version`). |
 | `--no-build` | Skip `nix build` and query existing build-trace entries directly. |
 | `--color <mode>` | Colorize output: `auto` (default), `always`, or `never`. |
 
 ### `dyndiff diff`
 
 ```bash
-dyndiff diff <A.json> <B.json> [--json] [--all] [--limit N] [--exit-code] [-q|--quiet] [--color auto|always|never]
+dyndiff diff <A> <B> [--build] [--json] [--all] [--limit N] [--exit-code] [-q|--quiet] [--color auto|always|never]
 ```
 
-Compares two saved `dyndiff trace --json` files by output identity, showing carried-over cache hits and added/removed outputs.
+Compares two traces by output identity, showing carried-over cache hits, CA early cutoffs, and added/removed outputs. `<A>` and `<B>` can each be a saved trace JSON file or a live Nix installable (e.g. `before.json .#my-pkg` or `.#pkg-a .#pkg-b`).
 
 | Option | Description |
 | --- | --- |
+| `--build` | Build live installable arguments before querying build-trace. |
 | `--json` | Machine-readable JSON output. |
-| `--all` | List all added/removed outputs without truncation. |
-| `--limit <N>` | Max added/removed outputs to list (default: `20`, must be `>= 0`). |
+| `--all` | List all added/removed/early-cutoff outputs without truncation. |
+| `--limit <N>` | Max entries per section to list (default: `20`, must be `>= 0`). |
 | `--exit-code` | Exit `1` if differences exist, `0` if identical, `2` on error. |
 | `-q`, `--quiet` | Suppress normal output (useful with `--exit-code` in scripts/CI). |
 | `--color <mode>` | Colorize output: `auto` (default), `always`, or `never`. |
@@ -38,14 +40,15 @@ Compares two saved `dyndiff trace --json` files by output identity, showing carr
 ### `dyndiff why`
 
 ```bash
-dyndiff why <A.json> <B.json> [target] [--json] [--all] [-v|--verbose] [--limit N] [--exit-code] [-q|--quiet] [--color auto|always|never]
+dyndiff why <A> <B> [target] [--build] [--json] [--all] [-v|--verbose] [--limit N] [--exit-code] [-q|--quiet] [--color auto|always|never]
 ```
 
-Explains why derivations rebuilt between two saved traces: pairs changed outputs and version-bumped inputs, rolls up top non-cascaded root causes, flags non-deterministic rebuilds (same `.drv`, different CA output), and handles GC'd `.drv`s gracefully.
+Explains why derivations rebuilt between two traces (saved JSON files or live Nix installables): pairs changed outputs and version-bumped inputs, includes early-cutoff drvs, rolls up top non-cascaded root causes, flags non-deterministic rebuilds (same `.drv`, different CA output), and handles GC'd `.drv`s gracefully.
 
 | Argument / Option | Description |
 | --- | --- |
 | `[target]` | Optional substring filter on output/drv name; enables full env & arg diffs. |
+| `--build` | Build live installable arguments before querying build-trace. |
 | `--json` | Machine-readable JSON output. |
 | `--all` | List all paired changed derivations without truncation. |
 | `-v`, `--verbose` | Expand full env & arg diffs for each listed derivation (even without `target`). |
