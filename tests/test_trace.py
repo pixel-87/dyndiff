@@ -358,6 +358,38 @@ class WhyTests(unittest.TestCase):
         self.assertIn("inputSrc: - old-only", causes)
         self.assertIn("inputSrc: + new-only", causes)
 
+    def test_why_includes_early_cutoff_drvs(self):
+        out_o = "/nix/store/11111111111111111111111111111111-tvm_ffi_binding.cpp.o"
+        drv_a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ninja-build.drv"
+        drv_b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-ninja-build.drv"
+        cc = "/nix/store/cccccccccccccccccccccccccccccccc-gcc/bin/g++"
+        long_prefix = " ".join(["-I/nix/store/00000000000000000000000000000000-inc/include"] * 8)
+        nix = self.FakeWhyNix(
+            {
+                drv_a: self._drv(
+                    cc,
+                    args=[f"g++ {long_prefix} -DEXT=foo_clean -c binding.cpp"],
+                ),
+                drv_b: self._drv(
+                    cc,
+                    args=[f"g++ {long_prefix} -DEXT=foo_dirty -c binding.cpp"],
+                ),
+            }
+        )
+        report = dyndiff.analyze_why(
+            nix,
+            [{"drv": drv_a, "out": out_o}],
+            [{"drv": drv_b, "out": out_o}],
+            target="tvm_ffi_binding",
+        )
+        self.assertEqual(len(report.pairs), 1)
+        self.assertTrue(report.pairs[0].early_cutoff)
+        rendered = dyndiff.render_why(report, detailed=True)
+        self.assertIn("1 early cutoff", rendered)
+        self.assertIn("tvm_ffi_binding.cpp.o: [early cutoff]", rendered)
+        self.assertIn("… -DEXT=foo_clean → -DEXT=foo_dirty …", rendered)
+        self.assertTrue(dyndiff.why_to_json(report)["pairs"][0]["early_cutoff"])
+
 
 class TraceSchemaTests(unittest.TestCase):
     def _write_json(self, tmpdir, name, obj):

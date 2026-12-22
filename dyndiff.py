@@ -310,8 +310,8 @@ def format_path_change(a: str, b: str) -> str:
     return f"{na} → {nb}"
 
 
-def compact_value(s: str, max_len: int = 120) -> str:
-    """Shorten /nix/store/<32-char>- prefixes and cap long values for display."""
+def compact_store_paths(s: str) -> str:
+    """Shorten /nix/store/<32-char>- prefixes without truncating."""
     out: list[str] = []
     i = 0
     prefix = "/nix/store/"
@@ -328,10 +328,80 @@ def compact_value(s: str, max_len: int = 120) -> str:
         else:
             out.append(prefix)
             i = idx + len(prefix)
-    compact = "".join(out)
-    if len(compact) > max_len:
-        return compact[: max_len - 1] + "…"
-    return compact
+    return "".join(out)
+
+
+def _truncate(s: str, max_len: int) -> str:
+    return s[: max_len - 1] + "…" if len(s) > max_len else s
+
+
+def compact_value(s: str, max_len: int = 120) -> str:
+    """Shorten /nix/store/<32-char>- prefixes and cap long values for display."""
+    return _truncate(compact_store_paths(s), max_len)
+
+
+def _diff_char_window(
+    a: str, b: str, context: int = 20, max_len: int = 120
+) -> str:
+    prefix = len(os.path.commonprefix([a, b]))
+    suffix = 0
+    max_suffix = min(len(a), len(b)) - prefix
+    while suffix < max_suffix and a[len(a) - 1 - suffix] == b[len(b) - 1 - suffix]:
+        suffix += 1
+
+    def _slice(s: str) -> str:
+        start = max(0, prefix - context)
+        end = min(len(s), len(s) - suffix + context)
+        chunk = ("…" if start > 0 else "") + s[start:end] + ("…" if end < len(s) else "")
+        return _truncate(chunk, max_len)
+
+    return f"{_slice(a)} → {_slice(b)}"
+
+
+def format_value_diff(a: str, b: str, max_len: int = 120, max_hunks: int = 4) -> str:
+    """Format a changed env/arg value, isolating differing tokens when long."""
+    ca = compact_store_paths(a)
+    cb = compact_store_paths(b)
+    if len(ca) <= max_len and len(cb) <= max_len:
+        return f"{ca} → {cb}"
+
+    if any(ch.isspace() for ch in ca) or any(ch.isspace() for ch in cb):
+        toks_a, toks_b, joiner = ca.split(), cb.split(), " "
+    elif ":" in ca or ":" in cb:
+        toks_a, toks_b, joiner = ca.split(":"), cb.split(":"), ":"
+    else:
+        return _diff_char_window(ca, cb, max_len=max_len)
+
+    if len(toks_a) <= 1 and len(toks_b) <= 1:
+        return _diff_char_window(ca, cb, max_len=max_len)
+
+    opcodes = difflib.SequenceMatcher(None, toks_a, toks_b).get_opcodes()
+    hunks: list[str] = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            continue
+        if tag == "replace":
+            sa = joiner.join(toks_a[i1:i2])
+            sb = joiner.join(toks_b[j1:j2])
+            if len(sa) > max_len or len(sb) > max_len:
+                hunks.append(_diff_char_window(sa, sb, max_len=max_len))
+            else:
+                hunks.append(f"{sa} → {sb}")
+        elif tag == "delete":
+            hunks.append(f"-{_truncate(joiner.join(toks_a[i1:i2]), max_len)}")
+        elif tag == "insert":
+            hunks.append(f"+{_truncate(joiner.join(toks_b[j1:j2]), max_len)}")
+
+    if not hunks:
+        return _diff_char_window(ca, cb, max_len=max_len)
+
+    shown = hunks[:max_hunks]
+    body = ", ".join(shown)
+    if len(hunks) > max_hunks:
+        body += f", … (+{len(hunks) - max_hunks} more)"
+    lead = "… " if opcodes[0][0] == "equal" else ""
+    trail = " …" if opcodes[-1][0] == "equal" else ""
+    return f"{lead}{body}{trail}"
 
 
 @dataclass
@@ -368,6 +438,7 @@ class DrvWhy:
     drv_b: str
     same_drv: bool = False
     missing: bool = False
+    early_cutoff: bool = False
     builder: tuple[str, str] | None = None
     system: tuple[str, str] | None = None
     inputs: list[InputChange] = field(default_factory=list)
@@ -586,7 +657,7 @@ def analyze_why(
         path
         for pair in (*d.added, *d.removed)
         for path in pair
-    }
+    } | {drv for _, drv_a, drv_b in d.early_cutoff for drv in (drv_a, drv_b)}
 
     rem_by_name: dict[str, list[tuple[str, str]]] = {}
     add_by_name: dict[str, list[tuple[str, str]]] = {}
@@ -612,12 +683,21 @@ def analyze_why(
     ]
     common_set = set(common_names)
 
+    early_cutoffs = [
+        (store_name(out), out, drv_a, drv_b)
+        for out, drv_a, drv_b in d.early_cutoff
+        if _matches(store_name(out), drv_a) or _matches(store_name(out), drv_b)
+    ]
+
     to_fetch: list[str] = []
     for name in common_names:
         for _, drv in rem_by_name[name]:
             to_fetch.append(drv)
         for _, drv in add_by_name[name]:
             to_fetch.append(drv)
+    for _, _, drv_a, drv_b in early_cutoffs:
+        to_fetch.append(drv_a)
+        to_fetch.append(drv_b)
     details = nix.drv_details(to_fetch)
 
     raw_pairs: list[tuple[str, str, str, str]] = []  # (name, out_b, drv_a, drv_b)
@@ -666,14 +746,21 @@ def analyze_why(
         for out_b, drv_b in lb[n_pair:]:
             unpaired_added[out_b] = drv_b
 
-    # Deduplicate multi-output drvs (same drv_a, drv_b).
-    grouped: dict[tuple[str, str], tuple[str, list[str]]] = {}
+    # Deduplicate multi-output drvs (same drv_a, drv_b). If any output changed,
+    # the drv is not early-cutoff overall.
+    grouped: dict[tuple[str, str], tuple[str, list[str], bool]] = {}
     for name, out_b, drv_a, drv_b in raw_pairs:
         key = (drv_a, drv_b)
         if key not in grouped:
-            grouped[key] = (name, [out_b])
+            grouped[key] = (name, [out_b], False)
         else:
             grouped[key][1].append(out_b)
+    for name, out, drv_a, drv_b in early_cutoffs:
+        key = (drv_a, drv_b)
+        if key not in grouped:
+            grouped[key] = (name, [out], True)
+        else:
+            grouped[key][1].append(out)
 
     rem_outs_by_drv: dict[str, list[str]] = {}
     add_outs_by_drv: dict[str, list[str]] = {}
@@ -685,7 +772,7 @@ def analyze_why(
     pairs: list[DrvWhy] = []
     cause_counts: Counter[str] = Counter()
 
-    for (drv_a, drv_b), (name, outs) in sorted(
+    for (drv_a, drv_b), (name, outs, is_cutoff) in sorted(
         grouped.items(), key=lambda kv: (kv[1][0], kv[0])
     ):
         if drv_a == drv_b:
@@ -711,11 +798,18 @@ def analyze_why(
                     drv_a=drv_a,
                     drv_b=drv_b,
                     missing=True,
+                    early_cutoff=is_cutoff,
                 )
             )
             continue
 
-        item = DrvWhy(name=name, outputs=outs, drv_a=drv_a, drv_b=drv_b)
+        item = DrvWhy(
+            name=name,
+            outputs=outs,
+            drv_a=drv_a,
+            drv_b=drv_b,
+            early_cutoff=is_cutoff,
+        )
         ba, bb = sa.get("builder"), sb.get("builder")
         if ba != bb and isinstance(ba, str) and isinstance(bb, str):
             item.builder = (ba, bb)
@@ -793,6 +887,7 @@ def render_why(
     n_pairs = len(report.pairs)
     n_missing = sum(1 for p in report.pairs if p.missing)
     n_cascaded = sum(1 for p in report.pairs if p.cascaded_only)
+    n_cutoff = sum(1 for p in report.pairs if p.early_cutoff)
 
     headline = paint(plural(n_pairs, "paired changed drv"), bold=True)
     extras: list[str] = []
@@ -800,6 +895,8 @@ def render_why(
         extras.append(f"{len(report.unpaired_added)} unpaired added")
     if report.unpaired_removed:
         extras.append(f"{len(report.unpaired_removed)} unpaired removed")
+    if n_cutoff:
+        extras.append(f"{n_cutoff} early cutoff")
     if n_missing:
         extras.append(f"{n_missing} missing from store (GC'd)")
     if n_cascaded:
@@ -826,9 +923,12 @@ def render_why(
     lines.append("")
     lines.append(paint("changed derivations:", bold=True))
     for p in shown:
-        lines.append(
-            "  " + paint(f"{p.name}:", bold=not p.cascaded_only, dim=p.cascaded_only)
+        header = paint(
+            f"{p.name}:", bold=not p.cascaded_only, dim=p.cascaded_only
         )
+        if p.early_cutoff:
+            header += " " + paint("[early cutoff]", fg=typer.colors.YELLOW)
+        lines.append("  " + header)
         if p.same_drv:
             lines.append(
                 "    "
@@ -889,7 +989,7 @@ def render_why(
                         lines.append(
                             "    "
                             + paint(
-                                f"env {ec.key} (cascaded): {compact_value(ec.a)} → {compact_value(ec.b)}",
+                                f"env {ec.key} (cascaded): {format_value_diff(ec.a, ec.b)}",
                                 dim=True,
                             )
                         )
@@ -897,7 +997,7 @@ def render_why(
                         lines.append(
                             "    "
                             + paint(f"env {ec.key}:", fg=typer.colors.CYAN)
-                            + f" {compact_value(ec.a)} → {compact_value(ec.b)}"
+                            + f" {format_value_diff(ec.a, ec.b)}"
                         )
             else:
                 direct_env = [ec.key for ec in p.env if not ec.cascaded]
@@ -923,7 +1023,7 @@ def render_why(
                         lines.append(
                             "    "
                             + paint(
-                                f"arg (cascaded): {compact_value(ac.a or '')} → {compact_value(ac.b or '')}",
+                                f"arg (cascaded): {format_value_diff(ac.a or '', ac.b or '')}",
                                 dim=True,
                             )
                         )
@@ -931,7 +1031,7 @@ def render_why(
                         lines.append(
                             "    "
                             + paint("arg:", fg=typer.colors.CYAN)
-                            + f" {compact_value(ac.a or '')} → {compact_value(ac.b or '')}"
+                            + f" {format_value_diff(ac.a or '', ac.b or '')}"
                         )
                     elif ac.change == "removed":
                         lines.append(
@@ -990,6 +1090,7 @@ def why_to_json(report: WhyReport) -> dict[str, object]:
                 "drv_b": p.drv_b,
                 "same_drv": p.same_drv,
                 "missing": p.missing,
+                "early_cutoff": p.early_cutoff,
                 "cascaded_only": p.cascaded_only,
                 "builder": list(p.builder) if p.builder else None,
                 "system": list(p.system) if p.system else None,
