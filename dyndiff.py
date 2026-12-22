@@ -1388,11 +1388,257 @@ def trace_diff_to_json(
     }
 
 
+@dataclass
+class DrvAudit:
+    name: str
+    drv: str
+    outputs: list[str]
+    missing: bool = False
+    builder: str = ""
+    system: str = ""
+    input_srcs: list[str] = field(default_factory=list)
+    input_drvs: list[str] = field(default_factory=list)
+    env: dict[str, str] = field(default_factory=dict)
+    args: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AuditReport:
+    drvs: list[DrvAudit]
+    shared_inputs: list[tuple[str, int]]
+
+
+def analyze_audit(
+    nix: NixStore,
+    entries: list[dict[str, str]],
+    target: str | None = None,
+) -> AuditReport:
+    """Inspect a single trace's .drvs for input counts, shared inputs
+    (cache-busting blast radius), and readable single-drv detail."""
+    needle = target.lower() if target else None
+    by_drv: dict[str, tuple[str, list[str]]] = {}
+    for e in entries:
+        drv = e["drv"]
+        out = e["out"]
+        label = _display_output_name(out, e.get("output_name", ""))
+        if drv not in by_drv:
+            by_drv[drv] = (label, [out])
+        elif out not in by_drv[drv][1]:
+            by_drv[drv][1].append(out)
+
+    selected = {
+        drv: info
+        for drv, info in by_drv.items()
+        if needle is None
+        or needle in info[0].lower()
+        or needle in store_name(drv).lower()
+    }
+    details = nix.drv_details(list(selected))
+
+    drvs: list[DrvAudit] = []
+    shared_counts: Counter[str] = Counter()
+    for drv, (name, outs) in selected.items():
+        spec = details.get(drv)
+        if spec is None:
+            drvs.append(DrvAudit(name=name, drv=drv, outputs=outs, missing=True))
+            continue
+        inputs = spec.get("inputs", {})
+        srcs = sorted(
+            ("/nix/store/" + s for s in inputs.get("srcs", [])),
+            key=lambda p: (store_name(p), p),
+        )
+        idrv = sorted(
+            ("/nix/store/" + k for k in inputs.get("drvs", {})),
+            key=lambda p: (store_name(p), p),
+        )
+        for in_name in {store_name(p) for p in (*srcs, *idrv)}:
+            shared_counts[in_name] += 1
+        drvs.append(
+            DrvAudit(
+                name=name,
+                drv=drv,
+                outputs=outs,
+                builder=spec.get("builder", ""),
+                system=spec.get("system", ""),
+                input_srcs=srcs,
+                input_drvs=idrv,
+                env=dict(cast(dict[str, str], spec.get("env", {}))),
+                args=list(cast(list[str], spec.get("args", []))),
+            )
+        )
+
+    drvs.sort(
+        key=lambda d: (
+            d.missing,
+            -(len(d.input_srcs) + len(d.input_drvs)),
+            d.name,
+            d.drv,
+        )
+    )
+    n_present = sum(1 for d in drvs if not d.missing)
+    shared_inputs = (
+        sorted(
+            ((k, c) for k, c in shared_counts.items() if c >= 2),
+            key=lambda kv: (-kv[1], kv[0]),
+        )
+        if n_present >= 2
+        else []
+    )
+    return AuditReport(drvs=drvs, shared_inputs=shared_inputs)
+
+
+def _format_store_item(path: str) -> str:
+    h, name = store_parts(path)
+    return f"{name} ({h}…)" if h else name
+
+
+def render_audit(
+    report: AuditReport,
+    detailed: bool = False,
+    limit: int | None = 10,
+    color: bool = False,
+) -> str:
+    paint = _Painter(color)
+    n_total = len(report.drvs)
+    present = [d for d in report.drvs if not d.missing]
+    n_missing = n_total - len(present)
+
+    headline = paint(plural(n_total, "drv"), bold=True)
+    extras: list[str] = []
+    if present:
+        src_counts = [len(d.input_srcs) for d in present]
+        if len(present) == 1:
+            extras.append(f"{plural(src_counts[0], 'inputSrc')}")
+        else:
+            avg = sum(src_counts) / len(src_counts)
+            extras.append(f"avg {avg:.1f} inputSrcs, max {max(src_counts)}")
+    if n_missing:
+        extras.append(f"{n_missing} missing from store (GC'd)")
+    if extras:
+        headline += " " + paint("(" + ", ".join(extras) + ")", dim=True)
+
+    lines: list[str] = [headline]
+    if not report.drvs:
+        return "\n".join(lines)
+
+    shown = report.drvs if limit is None else report.drvs[:limit]
+    if detailed:
+        for d in shown:
+            lines.append("")
+            lines.append(paint(f"{d.name}:", bold=True))
+            lines.append(
+                "  " + paint("drv:", fg=typer.colors.CYAN) + f" {compact_store_paths(d.drv)}"
+            )
+            if d.missing:
+                lines.append(paint("  derivation missing from store (GC'd)", dim=True))
+                continue
+            if d.builder:
+                lines.append(
+                    "  "
+                    + paint("builder:", fg=typer.colors.CYAN)
+                    + f" {compact_store_paths(d.builder)}"
+                )
+            if d.system:
+                lines.append(
+                    "  " + paint("system:", fg=typer.colors.CYAN) + f" {d.system}"
+                )
+            for title, paths in (
+                ("inputSrcs", d.input_srcs),
+                ("inputDrvs", d.input_drvs),
+            ):
+                if not paths:
+                    continue
+                lines.append(
+                    "  " + paint(f"{title} ({len(paths)}):", fg=typer.colors.CYAN)
+                )
+                for p in paths:
+                    lines.append(f"    {_format_store_item(p)}")
+            if d.args:
+                lines.append(
+                    "  " + paint(f"args ({len(d.args)}):", fg=typer.colors.CYAN)
+                )
+                for a in d.args:
+                    lines.append(f"    {compact_store_paths(a)}")
+            if d.env:
+                lines.append(
+                    "  " + paint(f"env ({len(d.env)}):", fg=typer.colors.CYAN)
+                )
+                for k in sorted(d.env):
+                    lines.append(f"    {k}={compact_value(d.env[k])}")
+        rest = len(report.drvs) - len(shown)
+        if rest > 0:
+            lines.append("")
+            lines.append(paint(f"… and {rest} more (pass --all)", dim=True))
+        return "\n".join(lines)
+
+    lines.append("")
+    lines.append(paint("heaviest drvs by inputs:", bold=True))
+    for d in shown:
+        if d.missing:
+            lines.append(
+                f"  {d.name}  " + paint("(missing from store)", dim=True)
+            )
+            continue
+        exe = d.builder.rsplit("/", 1)[-1] if d.builder else ""
+        exe_tag = f"  ({exe})" if exe else ""
+        counts = f"{plural(len(d.input_srcs), 'inputSrc')}, {plural(len(d.input_drvs), 'inputDrv')}"
+        lines.append(
+            f"  {paint(d.name, bold=True)}  {counts}" + paint(exe_tag, dim=True)
+        )
+    rest_drvs = len(report.drvs) - len(shown)
+    if rest_drvs > 0:
+        lines.append(
+            paint(f"  … and {rest_drvs} more (pass a name filter or --all)", dim=True)
+        )
+
+    if report.shared_inputs:
+        lines.append("")
+        lines.append(
+            paint("most shared inputs (cache-busting blast radius):", bold=True)
+        )
+        shown_shared = (
+            report.shared_inputs if limit is None else report.shared_inputs[:limit]
+        )
+        for name, count in shown_shared:
+            ratio = paint(f"({count}/{len(present)} drvs)", dim=True)
+            lines.append(f"  {name}  {ratio}")
+        rest_shared = len(report.shared_inputs) - len(shown_shared)
+        if rest_shared > 0:
+            lines.append(
+                paint(f"  … and {rest_shared} more (pass --all)", dim=True)
+            )
+
+    lines.append("")
+    lines.append(
+        paint(
+            "hint: pass a name filter or -v/--verbose to inspect individual .drvs",
+            dim=True,
+        )
+    )
+    return "\n".join(lines)
+
+
+def audit_to_json(report: AuditReport) -> dict[str, object]:
+    return {
+        "drvs": [vars(d) for d in report.drvs],
+        "shared_inputs": [
+            {"name": name, "count": count}
+            for name, count in report.shared_inputs
+        ],
+    }
+
+
 app = typer.Typer(add_completion=False)
 
 JsonOpt = Annotated[bool, typer.Option("--json", help="machine-readable output")]
 ShowAllOpt = Annotated[
     bool, typer.Option("--all", help="list all entries without truncation")
+]
+VerboseOpt = Annotated[
+    bool,
+    typer.Option(
+        "-v", "--verbose", help="expand detailed derivation fields"
+    ),
 ]
 ExitCodeOpt = Annotated[
     bool,
@@ -1602,12 +1848,7 @@ def why(
     ] = None,
     as_json: JsonOpt = False,
     show_all: ShowAllOpt = False,
-    verbose: Annotated[
-        bool,
-        typer.Option(
-            "-v", "--verbose", help="show full env and arg diffs for each drv"
-        ),
-    ] = False,
+    verbose: VerboseOpt = False,
     limit: Annotated[
         int,
         typer.Option(
@@ -1656,6 +1897,52 @@ def why(
             exit_code=exit_code,
             styled=styled,
         )
+
+
+@app.command()
+def audit(
+    spec: Annotated[
+        str, typer.Argument(help="saved trace JSON file or Nix installable")
+    ],
+    target: Annotated[
+        str | None,
+        typer.Argument(
+            help="optional substring filter on output/drv name for detailed view"
+        ),
+    ] = None,
+    as_json: JsonOpt = False,
+    show_all: ShowAllOpt = False,
+    verbose: VerboseOpt = False,
+    limit: Annotated[
+        int,
+        typer.Option(
+            "--limit", min=0, help="max drvs and shared inputs to list"
+        ),
+    ] = 10,
+    build: BuildOpt = False,
+    color: ColorOpt = ColorMode.auto,
+):
+    """Inspect a single trace's .drvs for cache hygiene: per-drv input counts,
+    inputs shared across drvs (closure leaks), and readable single-drv detail."""
+    nix = NixStore()
+    with _cli_errors(color_mode=color):
+        entries, warn = resolve_trace_entries(nix, spec, build=build)
+        if not as_json:
+            _warn(warn, color)
+        report = analyze_audit(nix, entries, target=target)
+        styled = False if as_json else use_color(color)
+        if as_json:
+            typer.echo(json.dumps(audit_to_json(report), indent=2), color=False)
+        else:
+            typer.echo(
+                render_audit(
+                    report,
+                    detailed=verbose or target is not None,
+                    limit=None if (show_all or target is not None) else limit,
+                    color=styled,
+                ),
+                color=styled,
+            )
 
 
 def main():

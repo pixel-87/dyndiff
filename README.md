@@ -74,9 +74,10 @@ changed derivations:
 
 ## Commands
 
-- **`dyndiff trace <installable>`** — build and capture a build-trace receipt (`--json` to save for diffing).
-- **`dyndiff diff <A.json> <B.json>`** — compare two saved traces by output identity (carried vs added/removed).
-- **`dyndiff why <A.json> <B.json> [target]`** — explain why derivations rebuilt, rolling up root causes vs cascaded rebuilds.
+- **`dyndiff trace <installable>`** — build and capture a build-trace receipt (`-o before.json` to save while printing).
+- **`dyndiff diff <A> <B>`** — compare two traces (saved JSONs or live installables) by output identity.
+- **`dyndiff why <A> <B> [target]`** — explain why derivations rebuilt, rolling up root causes vs cascaded rebuilds.
+- **`dyndiff audit <trace> [target]`** — inspect a single trace's `.drv`s for input counts, shared closure leaks, and readable `.drv` detail.
 
 See [docs/cli.md](docs/cli.md) (or `dyndiff --help`) for the full flag reference, CI exit codes, color behavior, and trace JSON schema.
 

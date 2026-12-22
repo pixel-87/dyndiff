@@ -599,6 +599,61 @@ class TraceSchemaTests(unittest.TestCase):
             with self.assertRaises(dyndiff.DyndiffError):
                 dyndiff.resolve_trace_entries(dyndiff.NixStore(), missing_json)
 
+    def test_audit_ranks_heaviest_drvs_shared_inputs_and_detail(self):
+        cc = "/nix/store/cccccccccccccccccccccccccccccccc-gcc/bin/g++"
+        leaked = "/nix/store/99999999999999999999999999999999-nix-2.36.0-dev"
+        s1 = "/nix/store/11111111111111111111111111111111-relu_cpu.cpp"
+        s2 = "/nix/store/22222222222222222222222222222222-binding.cpp"
+        d1 = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-ninja-build.drv"
+        d2 = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-ninja-build.drv"
+        o1 = "/nix/store/33333333333333333333333333333333-ninja-build"
+        o2 = "/nix/store/44444444444444444444444444444444-ninja-build"
+        nix = WhyTests.FakeWhyNix(
+            {
+                d1: {
+                    "builder": cc,
+                    "system": "x86_64-linux",
+                    "args": [f"g++ -c {s1}"],
+                    "inputs": {
+                        "srcs": [
+                            s1.removeprefix("/nix/store/"),
+                            leaked.removeprefix("/nix/store/"),
+                        ],
+                        "drvs": {},
+                    },
+                    "env": {"NIX_NINJA_INPUTS": s1},
+                },
+                d2: {
+                    "builder": cc,
+                    "system": "x86_64-linux",
+                    "args": [f"g++ -c {s2}"],
+                    "inputs": {
+                        "srcs": [leaked.removeprefix("/nix/store/")],
+                        "drvs": {},
+                    },
+                    "env": {},
+                },
+            }
+        )
+        entries = [
+            {"drv": d1, "output_name": "relu_cpu.cpp.o", "out": o1},
+            {"drv": d2, "output_name": "binding.cpp.o", "out": o2},
+        ]
+
+        overview = dyndiff.analyze_audit(nix, entries)
+        self.assertEqual(overview.drvs[0].name, "ninja-build^relu_cpu.cpp.o")
+        self.assertEqual(overview.shared_inputs, [("nix-2.36.0-dev", 2)])
+        rendered = dyndiff.render_audit(overview)
+        self.assertIn("heaviest drvs by inputs:", rendered)
+        self.assertIn("nix-2.36.0-dev  (2/2 drvs)", rendered)
+
+        filtered = dyndiff.analyze_audit(nix, entries, target="relu_cpu")
+        self.assertEqual(len(filtered.drvs), 1)
+        detail = dyndiff.render_audit(filtered, detailed=True)
+        self.assertIn("inputSrcs (2):", detail)
+        self.assertIn("nix-2.36.0-dev (99999999…)", detail)
+        self.assertIn("NIX_NINJA_INPUTS=11111111…-relu_cpu.cpp", detail)
+
 
 if __name__ == "__main__":
     unittest.main()

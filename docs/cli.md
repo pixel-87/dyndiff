@@ -57,6 +57,25 @@ Explains why derivations rebuilt between two traces (saved JSON files or live Ni
 | `-q`, `--quiet` | Suppress normal output (useful with `--exit-code` in scripts/CI). |
 | `--color <mode>` | Colorize output: `auto` (default), `always`, or `never`. |
 
+### `dyndiff audit`
+
+```bash
+dyndiff audit <trace> [target] [--build] [--json] [--all] [-v|--verbose] [--limit N] [--color auto|always|never]
+```
+
+Inspects a single trace's `.drv`s (saved JSON file or live Nix installable) for cache hygiene: ranks derivations by input count, lists inputs shared across multiple derivations (to catch closure leaks before a `nixpkgs` bump busts cache), and prints a readable view of individual dynamic `.drv`s.
+
+| Argument / Option | Description |
+| --- | --- |
+| `<trace>` | Saved trace JSON file or live Nix installable. |
+| `[target]` | Optional substring filter on output/drv name; enables detailed `.drv` view. |
+| `--build` | Build a live installable before querying build-trace. |
+| `--json` | Machine-readable JSON output. |
+| `--all` | List all drvs and shared inputs without truncation. |
+| `-v`, `--verbose` | Expand full `.drv` details (`builder`, `inputSrcs`, `inputDrvs`, `args`, `env`). |
+| `--limit <N>` | Max drvs and shared inputs to list in overview mode (default: `10`, must be `>= 0`). |
+| `--color <mode>` | Colorize output: `auto` (default), `always`, or `never`. |
+
 ## Exit Codes
 
 | Mode | `0` | `1` | `2` |
