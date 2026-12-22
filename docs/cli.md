@@ -83,6 +83,7 @@ Explains why derivations rebuilt between two saved traces: pairs changed outputs
   "entries": [
     {
       "drv": "/nix/store/....drv",
+      "output_name": "out",
       "out": "/nix/store/..."
     }
   ],

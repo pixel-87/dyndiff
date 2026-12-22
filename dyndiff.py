@@ -91,6 +91,7 @@ class NixStore:
         return [
             {
                 "drv": "/nix/store/" + e["key"]["drvPath"],
+                "output_name": e["key"]["outputName"],
                 "out": "/nix/store/" + e["value"]["outPath"],
             }
             for e in raw
@@ -175,14 +176,27 @@ class TraceReceipt:
     substituted: int
 
 
+@dataclass(frozen=True)
+class OutputEntry:
+    out: str
+    drv: str
+    output_name: str = ""
+
+
+@dataclass(frozen=True)
+class EarlyCutoff:
+    out: str
+    drv_a: str
+    drv_b: str
+    output_name: str = ""
+
+
 @dataclass
 class TraceDiff:
     carried: int
-    added: list[tuple[str, str]]  # (out, drv) pairs from B
-    removed: list[tuple[str, str]]  # (out, drv) pairs from A
-    early_cutoff: list[tuple[str, str, str]] = field(
-        default_factory=list
-    )  # (out, drv_a, drv_b): rebuilt with different drv, identical CA output
+    added: list[OutputEntry]
+    removed: list[OutputEntry]
+    early_cutoff: list[EarlyCutoff] = field(default_factory=list)
 
 
 def trace_counts(entries: list[dict[str, str]]) -> TraceCounts:
@@ -207,25 +221,44 @@ def trace_receipt(nix: NixStore, entries: list[dict[str, str]]) -> TraceReceipt:
     )
 
 
-def _group_drvs_by_out(entries: list[dict[str, str]]) -> dict[str, set[str]]:
-    by_out: dict[str, set[str]] = {}
+def _group_drvs_by_out(
+    entries: list[dict[str, str]],
+) -> dict[str, set[tuple[str, str]]]:
+    by_out: dict[str, set[tuple[str, str]]] = {}
     for e in entries:
-        by_out.setdefault(e["out"], set()).add(e["drv"])
+        by_out.setdefault(e["out"], set()).add(
+            (e["drv"], e.get("output_name", ""))
+        )
     return by_out
+
+
+def _display_output_name(out: str, output_name: str) -> str:
+    name = store_name(out)
+    if output_name and output_name != "out" and output_name not in name:
+        return f"{name}^{output_name}"
+    return name
+
+
+def _with_output_suffix(label: str, output_name: str) -> str:
+    return f"{label}^{output_name}" if output_name and output_name != "out" else label
 
 
 def diff_traces(a: list[dict[str, str]], b: list[dict[str, str]]) -> TraceDiff:
     """Compare two trace closures by output identity:
     - carried: identical output and no new drv ran for it (cache hit)
     - early_cutoff: identical CA output produced by a new drv (rebuilt, cutoff)
-    - added / removed: (out, drv) pairs present on only one side."""
+    - added / removed: OutputEntry items present on only one side."""
     a_outs = _group_drvs_by_out(a)
     b_outs = _group_drvs_by_out(b)
 
     carried = 0
-    early_cutoff: list[tuple[str, str, str]] = []
+    early_cutoff: list[EarlyCutoff] = []
     for out in sorted(a_outs.keys() & b_outs.keys()):
-        sa, sb = a_outs[out], b_outs[out]
+        sa = {drv for drv, _ in a_outs[out]}
+        sb_map: dict[str, str] = {}
+        for drv, oname in sorted(b_outs[out]):
+            sb_map.setdefault(drv, oname)
+        sb = set(sb_map)
         new_drvs = sorted(sb - sa)
         if not new_drvs:
             carried += 1
@@ -233,17 +266,19 @@ def diff_traces(a: list[dict[str, str]], b: list[dict[str, str]]) -> TraceDiff:
         old_drvs = sorted(sa - sb) or sorted(sa)
         for idx, drv_b in enumerate(new_drvs):
             drv_a = old_drvs[min(idx, len(old_drvs) - 1)]
-            early_cutoff.append((out, drv_a, drv_b))
+            early_cutoff.append(
+                EarlyCutoff(out, drv_a, drv_b, output_name=sb_map[drv_b])
+            )
 
     added = [
-        (out, drv)
+        OutputEntry(out, drv, output_name=oname)
         for out in sorted(b_outs.keys() - a_outs.keys())
-        for drv in sorted(b_outs[out])
+        for drv, oname in sorted(b_outs[out])
     ]
     removed = [
-        (out, drv)
+        OutputEntry(out, drv, output_name=oname)
         for out in sorted(a_outs.keys() - b_outs.keys())
-        for drv in sorted(a_outs[out])
+        for drv, oname in sorted(a_outs[out])
     ]
     return TraceDiff(
         carried=carried,
@@ -657,16 +692,20 @@ def analyze_why(
     d = diff_traces(a_entries, b_entries)
     trace_changed = {
         path
-        for pair in (*d.added, *d.removed)
-        for path in pair
-    } | {drv for _, drv_a, drv_b in d.early_cutoff for drv in (drv_a, drv_b)}
+        for e in (*d.added, *d.removed)
+        for path in (e.out, e.drv)
+    } | {drv for ec in d.early_cutoff for drv in (ec.drv_a, ec.drv_b)}
 
     rem_by_name: dict[str, list[tuple[str, str]]] = {}
     add_by_name: dict[str, list[tuple[str, str]]] = {}
-    for out, drv in d.removed:
-        rem_by_name.setdefault(store_name(out), []).append((out, drv))
-    for out, drv in d.added:
-        add_by_name.setdefault(store_name(out), []).append((out, drv))
+    for e in d.removed:
+        rem_by_name.setdefault(
+            _display_output_name(e.out, e.output_name), []
+        ).append((e.out, e.drv))
+    for e in d.added:
+        add_by_name.setdefault(
+            _display_output_name(e.out, e.output_name), []
+        ).append((e.out, e.drv))
 
     needle = target.lower() if target else None
 
@@ -686,9 +725,10 @@ def analyze_why(
     common_set = set(common_names)
 
     early_cutoffs = [
-        (store_name(out), out, drv_a, drv_b)
-        for out, drv_a, drv_b in d.early_cutoff
-        if _matches(store_name(out), drv_a) or _matches(store_name(out), drv_b)
+        (_display_output_name(ec.out, ec.output_name), ec.out, ec.drv_a, ec.drv_b)
+        for ec in d.early_cutoff
+        if _matches(_display_output_name(ec.out, ec.output_name), ec.drv_a)
+        or _matches(_display_output_name(ec.out, ec.output_name), ec.drv_b)
     ]
 
     to_fetch: list[str] = []
@@ -766,10 +806,10 @@ def analyze_why(
 
     rem_outs_by_drv: dict[str, list[str]] = {}
     add_outs_by_drv: dict[str, list[str]] = {}
-    for out, drv in d.removed:
-        rem_outs_by_drv.setdefault(drv, []).append(out)
-    for out, drv in d.added:
-        add_outs_by_drv.setdefault(drv, []).append(out)
+    for e in d.removed:
+        rem_outs_by_drv.setdefault(e.drv, []).append(e.out)
+    for e in d.added:
+        add_outs_by_drv.setdefault(e.drv, []).append(e.out)
 
     pairs: list[DrvWhy] = []
     cause_counts: Counter[str] = Counter()
@@ -1223,9 +1263,13 @@ def load_trace_entries(path: str) -> list[dict[str, str]]:
             not isinstance(entry, dict)
             or not isinstance(entry.get("drv"), str)
             or not isinstance(entry.get("out"), str)
+            or (
+                "output_name" in entry
+                and not isinstance(entry["output_name"], str)
+            )
         ):
             raise DyndiffError(
-                f"not a trace file ({path}): entries[{idx}] must have string 'drv' and 'out'"
+                f"not a trace file ({path}): entries[{idx}] must have string 'drv', 'out', and optional 'output_name'"
             )
     return cast(list[dict[str, str]], entries)
 
@@ -1273,19 +1317,30 @@ def render_trace_diff(
     sections: list[tuple[str, list[tuple[str, str]], str]] = [
         (
             "added",
-            [(short(out), short(drv)) for out, drv in d.added],
+            [
+                (short(e.out), _with_output_suffix(short(e.drv), e.output_name))
+                for e in d.added
+            ],
             typer.colors.GREEN,
         ),
         (
             "removed",
-            [(short(out), short(drv)) for out, drv in d.removed],
+            [
+                (short(e.out), _with_output_suffix(short(e.drv), e.output_name))
+                for e in d.removed
+            ],
             typer.colors.RED,
         ),
         (
             "early cutoff",
             [
-                (short(out), format_path_change(drv_a, drv_b))
-                for out, drv_a, drv_b in d.early_cutoff
+                (
+                    short(ec.out),
+                    _with_output_suffix(
+                        format_path_change(ec.drv_a, ec.drv_b), ec.output_name
+                    ),
+                )
+                for ec in d.early_cutoff
             ],
             typer.colors.YELLOW,
         ),
@@ -1313,12 +1368,9 @@ def trace_diff_to_json(
         "a": vars(a),
         "b": vars(b),
         "carried": d.carried,
-        "early_cutoff": [
-            {"out": out, "drv_a": drv_a, "drv_b": drv_b}
-            for out, drv_a, drv_b in d.early_cutoff
-        ],
-        "added": [{"out": out, "drv": drv} for out, drv in d.added],
-        "removed": [{"out": out, "drv": drv} for out, drv in d.removed],
+        "early_cutoff": [vars(ec) for ec in d.early_cutoff],
+        "added": [vars(e) for e in d.added],
+        "removed": [vars(e) for e in d.removed],
     }
 
 

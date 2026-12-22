@@ -114,7 +114,10 @@ class TraceDiffTests(unittest.TestCase):
         d = dyndiff.TraceDiff(
             carried=1,
             added=[
-                (f"/nix/store/{i:032d}-out{i}", f"/nix/store/{i:032d}-out{i}.drv")
+                dyndiff.OutputEntry(
+                    f"/nix/store/{i:032d}-out{i}",
+                    f"/nix/store/{i:032d}-out{i}.drv",
+                )
                 for i in range(n)
             ],
             removed=[],
@@ -133,8 +136,14 @@ class TraceDiffTests(unittest.TestCase):
         d = dyndiff.diff_traces(a, b)
         self.assertEqual(d.carried, 1)
         self.assertEqual(d.early_cutoff, [])
-        self.assertEqual(d.added, [("/nix/store/3-new", "/nix/store/b-new.drv")])
-        self.assertEqual(d.removed, [("/nix/store/2-old", "/nix/store/a-old.drv")])
+        self.assertEqual(
+            d.added,
+            [dyndiff.OutputEntry("/nix/store/3-new", "/nix/store/b-new.drv")],
+        )
+        self.assertEqual(
+            d.removed,
+            [dyndiff.OutputEntry("/nix/store/2-old", "/nix/store/a-old.drv")],
+        )
 
     def test_diff_traces_separates_early_cutoff_and_keeps_same_output_drvs(self):
         out_o = "/nix/store/11111111111111111111111111111111-ftglyph.o"
@@ -145,22 +154,32 @@ class TraceDiffTests(unittest.TestCase):
         d2 = "/nix/store/dddddddddddddddddddddddddddddddd-empty2.drv"
 
         d = dyndiff.diff_traces(
-            [{"drv": drv_a, "out": out_o}],
+            [{"drv": drv_a, "output_name": "ftglyph.o", "out": out_o}],
             [
-                {"drv": drv_b, "out": out_o},
-                {"drv": d1, "out": shared_out},
-                {"drv": d2, "out": shared_out},
+                {"drv": drv_b, "output_name": "ftglyph.o", "out": out_o},
+                {"drv": d1, "output_name": "out", "out": shared_out},
+                {"drv": d2, "output_name": "dev", "out": shared_out},
             ],
         )
         self.assertEqual(d.carried, 0)
-        self.assertEqual(d.early_cutoff, [(out_o, drv_a, drv_b)])
-        self.assertEqual(d.added, [(shared_out, d1), (shared_out, d2)])
+        self.assertEqual(
+            d.early_cutoff,
+            [dyndiff.EarlyCutoff(out_o, drv_a, drv_b, output_name="ftglyph.o")],
+        )
+        self.assertEqual(
+            d.added,
+            [
+                dyndiff.OutputEntry(shared_out, d1, output_name="out"),
+                dyndiff.OutputEntry(shared_out, d2, output_name="dev"),
+            ],
+        )
 
         rendered = dyndiff.render_trace_diff(
             dyndiff.TraceCounts(1, 1), dyndiff.TraceCounts(3, 2), d
         )
         self.assertIn("1 early cutoff", rendered)
-        self.assertIn("ftglyph.o.drv (aaaaaaaa… → bbbbbbbb…)", rendered)
+        self.assertIn("ftglyph.o.drv (aaaaaaaa… → bbbbbbbb…)^ftglyph.o", rendered)
+        self.assertIn("empty2.drv^dev", rendered)
 
     def test_render_trace_diff_respects_limit_and_all(self):
         ra, rb, d = self._sample(25)
@@ -391,6 +410,16 @@ class WhyTests(unittest.TestCase):
         self.assertIn("tvm_ffi_binding.cpp.o: [early cutoff]", rendered)
         self.assertIn("… -DEXT=foo_clean → -DEXT=foo_dirty …", rendered)
         self.assertTrue(dyndiff.why_to_json(report)["pairs"][0]["early_cutoff"])
+
+        # Same ninja-build output name distinguished by output_name
+        generic_out = "/nix/store/22222222222222222222222222222222-ninja-build"
+        report2 = dyndiff.analyze_why(
+            nix,
+            [{"drv": drv_a, "output_name": "relu_cpu.cpp.o", "out": generic_out}],
+            [{"drv": drv_b, "output_name": "relu_cpu.cpp.o", "out": generic_out}],
+            target="relu_cpu",
+        )
+        self.assertEqual(report2.pairs[0].name, "ninja-build^relu_cpu.cpp.o")
 
     def test_why_skips_output_env_vars_and_input_echo_root_causes(self):
         src_a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-relu_cpu.cpp"
