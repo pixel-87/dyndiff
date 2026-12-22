@@ -196,11 +196,12 @@ class WhyTests(unittest.TestCase):
         def drv_details(self, drvs):
             return {d: self.details[d] for d in drvs if d in self.details}
 
-    def _drv(self, builder, srcs=(), drvs=(), env=None, args=()):
+    def _drv(self, builder, srcs=(), drvs=(), env=None, args=(), outputs=None):
         return {
             "builder": builder,
             "system": "x86_64-linux",
             "args": list(args),
+            "outputs": outputs if outputs is not None else {"out": {}},
             "inputs": {
                 "srcs": [s.removeprefix("/nix/store/") for s in srcs],
                 "drvs": {d.removeprefix("/nix/store/"): {} for d in drvs},
@@ -389,6 +390,56 @@ class WhyTests(unittest.TestCase):
         self.assertIn("tvm_ffi_binding.cpp.o: [early cutoff]", rendered)
         self.assertIn("… -DEXT=foo_clean → -DEXT=foo_dirty …", rendered)
         self.assertTrue(dyndiff.why_to_json(report)["pairs"][0]["early_cutoff"])
+
+    def test_why_skips_output_env_vars_and_input_echo_root_causes(self):
+        src_a = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-relu_cpu.cpp"
+        src_b = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-relu_cpu.cpp"
+        out_a = "/nix/store/11111111111111111111111111111111-relu.o"
+        out_b = "/nix/store/22222222222222222222222222222222-relu.o"
+        da = "/nix/store/11111111111111111111111111111111-relu.o.drv"
+        db = "/nix/store/22222222222222222222222222222222-relu.o.drv"
+        cc = "/nix/store/cccccccccccccccccccccccccccccccc-gcc/bin/g++"
+        nix = self.FakeWhyNix(
+            {
+                da: self._drv(
+                    cc,
+                    srcs=[src_a],
+                    outputs={"out": {}, "dev": {}},
+                    env={
+                        "out": out_a,
+                        "dev": out_a + "-dev",
+                        "NIX_NINJA_INPUTS": src_a,
+                        "CFLAGS": "-O2",
+                    },
+                ),
+                db: self._drv(
+                    cc,
+                    srcs=[src_b],
+                    outputs={"out": {}, "dev": {}},
+                    env={
+                        "out": out_b,
+                        "dev": out_b + "-dev",
+                        "NIX_NINJA_INPUTS": src_b,
+                        "CFLAGS": "-O3",
+                    },
+                ),
+            }
+        )
+        report = dyndiff.analyze_why(
+            nix, [{"drv": da, "out": out_a}], [{"drv": db, "out": out_b}]
+        )
+        env_keys = [ec.key for ec in report.pairs[0].env]
+        self.assertNotIn("out", env_keys)
+        self.assertNotIn("dev", env_keys)
+        self.assertIn("NIX_NINJA_INPUTS", env_keys)
+        self.assertIn("CFLAGS", env_keys)
+
+        causes = {label for label, _ in report.root_causes}
+        self.assertIn("inputSrc: relu_cpu.cpp (aaaaaaaa… → bbbbbbbb…)", causes)
+        self.assertIn("env CFLAGS", causes)
+        self.assertNotIn("env out", causes)
+        self.assertNotIn("env dev", causes)
+        self.assertNotIn("env NIX_NINJA_INPUTS", causes)
 
 
 class TraceSchemaTests(unittest.TestCase):

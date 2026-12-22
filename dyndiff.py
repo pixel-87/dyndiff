@@ -555,15 +555,17 @@ def _pair_store_sets(
     return changes
 
 
-def _build_cascaded_subst(
+def _build_input_subst(
     inputs: list[InputChange],
     rem_outs_by_drv: dict[str, list[str]],
     add_outs_by_drv: dict[str, list[str]],
+    *,
+    cascaded_only: bool = False,
 ) -> Callable[[str], str] | None:
-    """Return a single-pass replacer mapping cascaded input store paths from A -> B."""
+    """Return a single-pass replacer mapping paired input store paths from A -> B."""
     mapping: dict[str, str] = {}
     for ic in inputs:
-        if not (ic.cascaded and ic.a and ic.b):
+        if not (ic.a and ic.b) or (cascaded_only and not ic.cascaded):
             continue
         mapping[ic.a] = ic.b
         if ic.kind == "inputDrv":
@@ -580,7 +582,7 @@ def _build_cascaded_subst(
     return lambda s: pattern.sub(lambda m: mapping[m.group(0)], s)
 
 
-def _is_cascaded_value_change(
+def _matches_subst(
     va: str | None, vb: str | None, subst: Callable[[str], str] | None
 ) -> bool:
     return subst is not None and va is not None and vb is not None and subst(va) == vb
@@ -603,7 +605,7 @@ def _diff_args(
                         "changed",
                         a_item,
                         b_item,
-                        cascaded=_is_cascaded_value_change(a_item, b_item, subst),
+                        cascaded=_matches_subst(a_item, b_item, subst),
                     )
                 )
         elif tag == "replace":
@@ -614,7 +616,7 @@ def _diff_args(
                     "changed",
                     a_joined,
                     b_joined,
-                    cascaded=_is_cascaded_value_change(a_joined, b_joined, subst),
+                    cascaded=_matches_subst(a_joined, b_joined, subst),
                 )
             )
         elif tag == "delete":
@@ -841,24 +843,34 @@ def analyze_why(
             if not ic.cascaded:
                 cause_counts[f"{ic.kind}: {ic.label}"] += 1
 
-        subst = _build_cascaded_subst(
+        cascaded_subst = _build_input_subst(
+            item.inputs, rem_outs_by_drv, add_outs_by_drv, cascaded_only=True
+        )
+        all_input_subst = _build_input_subst(
             item.inputs, rem_outs_by_drv, add_outs_by_drv
         )
 
+        # Output-path env vars (out, dev, ...) are derived from other changes
+        # on input-addressed drvs, never root causes themselves.
+        common_output_keys = set(sa.get("outputs", {})) & set(
+            sb.get("outputs", {})
+        )
         env_a = cast(dict[str, str], sa.get("env", {}))
         env_b = cast(dict[str, str], sb.get("env", {}))
         for key in sorted(env_a.keys() | env_b.keys()):
+            if key in common_output_keys:
+                continue
             va, vb = env_a.get(key), env_b.get(key)
             if va != vb:
-                cascaded = _is_cascaded_value_change(va, vb, subst)
+                cascaded = _matches_subst(va, vb, cascaded_subst)
                 item.env.append(EnvChange(key, va, vb, cascaded=cascaded))
-                if not cascaded:
+                if not cascaded and not _matches_subst(va, vb, all_input_subst):
                     cause_counts[f"env {key}"] += 1
 
         args_a = cast(list[str], sa.get("args", []))
         args_b = cast(list[str], sb.get("args", []))
         if args_a != args_b:
-            item.args = _diff_args(args_a, args_b, subst=subst)
+            item.args = _diff_args(args_a, args_b, subst=cascaded_subst)
 
         pairs.append(item)
 
