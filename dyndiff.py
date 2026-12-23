@@ -371,14 +371,18 @@ def _truncate(s: str, max_len: int) -> str:
     return s[: max_len - 1] + "…" if len(s) > max_len else s
 
 
-def compact_value(s: str, max_len: int = 120) -> str:
-    """Shorten /nix/store/<32-char>- prefixes and cap long values for display."""
-    return _truncate(compact_store_paths(s), max_len)
+def compact_value(s: str, max_len: int | None = 120) -> str:
+    """Shorten /nix/store/<32-char>- prefixes, flatten newlines, and optionally
+    cap length for single-line display."""
+    flat = compact_store_paths(s).replace("\n", "\\n")
+    return _truncate(flat, max_len) if max_len is not None else flat
 
 
 def _diff_char_window(
     a: str, b: str, context: int = 20, max_len: int = 120
 ) -> str:
+    a = a.replace("\n", "\\n")
+    b = b.replace("\n", "\\n")
     prefix = len(os.path.commonprefix([a, b]))
     suffix = 0
     max_suffix = min(len(a), len(b)) - prefix
@@ -395,10 +399,11 @@ def _diff_char_window(
 
 
 def format_value_diff(a: str, b: str, max_len: int = 120, max_hunks: int = 4) -> str:
-    """Format a changed env/arg value, isolating differing tokens when long."""
+    """Format a changed env/arg value, isolating differing tokens when long or
+    multiline."""
     ca = compact_store_paths(a)
     cb = compact_store_paths(b)
-    if len(ca) <= max_len and len(cb) <= max_len:
+    if "\n" not in ca and "\n" not in cb and len(ca) <= max_len and len(cb) <= max_len:
         return f"{ca} → {cb}"
 
     if any(ch.isspace() for ch in ca) or any(ch.isspace() for ch in cb):

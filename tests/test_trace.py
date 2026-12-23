@@ -505,6 +505,16 @@ class WhyTests(unittest.TestCase):
         self.assertIn("unpaired added:", rendered)
         self.assertIn("new-unit.o  [33333333…-new-unit.o.drv → 33333333…]", rendered)
 
+    def test_multiline_env_diff_stays_single_line(self):
+        a = "runHook preBuild\nnix-ninja _relu_cpu_a.so\nrunHook postBuild\n"
+        b = "runHook preBuild\nnix-ninja _relu_cpu_b.so\nrunHook postBuild\n"
+        diff = dyndiff.format_value_diff(a, b)
+        self.assertNotIn("\n", diff)
+        self.assertEqual(diff, "… _relu_cpu_a.so → _relu_cpu_b.so …")
+        self.assertEqual(
+            dyndiff.compact_value("line1\nline2\n"), "line1\\nline2\\n"
+        )
+
 
 class TraceSchemaTests(unittest.TestCase):
     def _write_json(self, tmpdir, name, obj):
