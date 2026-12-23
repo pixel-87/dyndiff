@@ -1558,6 +1558,7 @@ def render_audit(
     detailed: bool = False,
     limit: int | None = 10,
     color: bool = False,
+    full_env: bool = False,
 ) -> str:
     paint = _Painter(color)
     n_total = len(report.drvs)
@@ -1584,6 +1585,8 @@ def render_audit(
 
     shown = report.drvs if limit is None else report.drvs[:limit]
     if detailed:
+        env_cap = None if full_env else 120
+        truncated_env = False
         for d in shown:
             lines.append("")
             lines.append(paint(f"{d.name}:", bold=True))
@@ -1625,11 +1628,20 @@ def render_audit(
                     "  " + paint(f"env ({len(d.env)}):", fg=typer.colors.CYAN)
                 )
                 for k in sorted(d.env):
-                    lines.append(f"    {k}={compact_value(d.env[k])}")
+                    flat = compact_value(d.env[k], max_len=None)
+                    if env_cap is not None and len(flat) > env_cap:
+                        truncated_env = True
+                        flat = _truncate(flat, env_cap)
+                    lines.append(f"    {k}={flat}")
         rest = len(report.drvs) - len(shown)
         if rest > 0:
             lines.append("")
             lines.append(paint(f"… and {rest} more (pass --all)", dim=True))
+        if truncated_env:
+            lines.append("")
+            lines.append(
+                paint("hint: pass --all to show full env values", dim=True)
+            )
         return "\n".join(lines)
 
     lines.append("")
@@ -2002,6 +2014,7 @@ def audit(
                     detailed=verbose or target is not None,
                     limit=None if (show_all or target is not None) else limit,
                     color=styled,
+                    full_env=show_all,
                 ),
                 color=styled,
             )

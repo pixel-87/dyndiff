@@ -665,7 +665,10 @@ class TraceSchemaTests(unittest.TestCase):
                         ],
                         "drvs": {},
                     },
-                    "env": {"NIX_NINJA_INPUTS": s1},
+                    "env": {
+                        "NIX_NINJA_INPUTS": s1,
+                        "NIX_CFLAGS_COMPILE": " ".join(f"-I/dir{i}" for i in range(30)),
+                    },
                 },
                 d2: {
                     "builder": cc,
@@ -697,6 +700,12 @@ class TraceSchemaTests(unittest.TestCase):
         self.assertIn("inputSrcs (2):", detail)
         self.assertIn("nix-2.36.0-dev (99999999…)", detail)
         self.assertIn("NIX_NINJA_INPUTS=11111111…-relu_cpu.cpp", detail)
+        self.assertNotIn("-I/dir29", detail)
+        self.assertIn("hint: pass --all to show full env values", detail)
+
+        full_detail = dyndiff.render_audit(filtered, detailed=True, full_env=True)
+        self.assertIn("-I/dir29", full_detail)
+        self.assertNotIn("hint: pass --all", full_detail)
 
 
 if __name__ == "__main__":
