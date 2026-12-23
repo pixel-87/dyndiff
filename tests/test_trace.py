@@ -478,6 +478,33 @@ class WhyTests(unittest.TestCase):
         self.assertNotIn("env dev", causes)
         self.assertNotIn("env NIX_NINJA_INPUTS", causes)
 
+    def test_why_counts_args_root_cause_and_lists_unpaired(self):
+        out_a = "/nix/store/11111111111111111111111111111111-app"
+        out_b = "/nix/store/22222222222222222222222222222222-app"
+        da = "/nix/store/11111111111111111111111111111111-app.drv"
+        db = "/nix/store/22222222222222222222222222222222-app.drv"
+        extra_out = "/nix/store/33333333333333333333333333333333-new-unit.o"
+        extra_drv = "/nix/store/33333333333333333333333333333333-new-unit.o.drv"
+        cc = "/nix/store/cccccccccccccccccccccccccccccccc-gcc/bin/gcc"
+
+        nix = self.FakeWhyNix(
+            {
+                da: self._drv(cc, args=["-O2", "a.o", "b.o"]),
+                db: self._drv(cc, args=["-O2", "b.o", "a.o"]),
+            }
+        )
+        report = dyndiff.analyze_why(
+            nix,
+            [{"drv": da, "out": out_a}],
+            [{"drv": db, "out": out_b}, {"drv": extra_drv, "out": extra_out}],
+        )
+        self.assertEqual(report.root_causes, [("args", 1)])
+        rendered = dyndiff.render_why(report, detailed=True, show_causes=True)
+        self.assertIn("top root causes (non-cascaded):", rendered)
+        self.assertIn("args  (1 drv)", rendered)
+        self.assertIn("unpaired added:", rendered)
+        self.assertIn("new-unit.o  [33333333…-new-unit.o.drv → 33333333…]", rendered)
+
 
 class TraceSchemaTests(unittest.TestCase):
     def _write_json(self, tmpdir, name, obj):

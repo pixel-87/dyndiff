@@ -912,6 +912,15 @@ def analyze_why(
         args_b = cast(list[str], sb.get("args", []))
         if args_a != args_b:
             item.args = _diff_args(args_a, args_b, subst=cascaded_subst)
+            if any(
+                not ac.cascaded
+                and not (
+                    ac.change == "changed"
+                    and _matches_subst(ac.a, ac.b, all_input_subst)
+                )
+                for ac in item.args
+            ):
+                cause_counts["args"] += 1
 
         pairs.append(item)
 
@@ -930,11 +939,38 @@ def _format_key_preview(keys: list[str], cap: int = 8) -> str:
     return ", ".join(keys[:cap]) + suffix
 
 
+def _append_output_section(
+    lines: list[str],
+    title: str,
+    rows: list[tuple[str, str]],
+    fg: str,
+    paint: _Painter,
+    limit: int | None = None,
+    note: str = "",
+) -> None:
+    if not rows:
+        return
+    lines.append("")
+    heading = paint(title, fg=fg, bold=True)
+    if note:
+        heading += " " + paint(f"({note})", dim=True)
+    lines.append(heading + paint(":", fg=fg, bold=True))
+    shown = rows if limit is None else rows[:limit]
+    for label, meta in shown:
+        lines.append(
+            "  " + paint(label, fg=fg) + "  " + paint(f"[{meta}]", dim=True)
+        )
+    rest = len(rows) - len(shown)
+    if rest > 0:
+        lines.append(paint(f"  … and {rest} more", dim=True))
+
+
 def render_why(
     report: WhyReport,
     detailed: bool = False,
     limit: int | None = 10,
     color: bool = False,
+    show_causes: bool | None = None,
 ) -> str:
     paint = _Painter(color)
     n_pairs = len(report.pairs)
@@ -958,10 +994,11 @@ def render_why(
         headline += " " + paint("(" + ", ".join(extras) + ")", dim=True)
 
     lines: list[str] = [headline]
-    if n_pairs == 0:
+    if n_pairs == 0 and not report.unpaired_added and not report.unpaired_removed:
         return "\n".join(lines)
 
-    if report.root_causes and not detailed:
+    include_causes = not detailed if show_causes is None else show_causes
+    if report.root_causes and include_causes:
         lines.append("")
         lines.append(paint("top root causes (non-cascaded):", bold=True))
         for label, count in report.root_causes[:10]:
@@ -973,8 +1010,9 @@ def render_why(
             lines.append(paint(f"  … and {rest_causes} more", dim=True))
 
     shown = report.pairs if limit is None else report.pairs[:limit]
-    lines.append("")
-    lines.append(paint("changed derivations:", bold=True))
+    if shown:
+        lines.append("")
+        lines.append(paint("changed derivations:", bold=True))
     for p in shown:
         header = paint(
             f"{p.name}:", bold=not p.cascaded_only, dim=p.cascaded_only
@@ -1127,6 +1165,21 @@ def render_why(
     if rest > 0:
         lines.append(
             paint(f"  … and {rest} more (pass a name filter or --all)", dim=True)
+        )
+    for title, mapping, fg in (
+        ("unpaired added", report.unpaired_added, typer.colors.GREEN),
+        ("unpaired removed", report.unpaired_removed, typer.colors.RED),
+    ):
+        _append_output_section(
+            lines,
+            title,
+            sorted(
+                (store_name(out), _format_diff_meta(out, compact_store_paths(drv)))
+                for out, drv in mapping.items()
+            ),
+            fg,
+            paint,
+            limit=limit,
         )
     if not detailed and any(p.env or p.args for p in shown):
         lines.append("")
@@ -1372,21 +1425,9 @@ def render_trace_diff(
         ),
     ]
     for title, note, rows, fg in sections:
-        if not rows:
-            continue
-        lines.append("")
-        heading = paint(title, fg=fg, bold=True)
-        if note:
-            heading += " " + paint(f"({note})", dim=True)
-        lines.append(heading + paint(":", fg=fg, bold=True))
-        shown = rows if limit is None else rows[:limit]
-        for label, meta in shown:
-            lines.append(
-                "  " + paint(label, fg=fg) + "  " + paint(f"[{meta}]", dim=True)
-            )
-        rest = len(rows) - len(shown)
-        if rest > 0:
-            lines.append(paint(f"  … and {rest} more", dim=True))
+        _append_output_section(
+            lines, title, rows, fg, paint, limit=limit, note=note
+        )
     return "\n".join(lines)
 
 
@@ -1905,6 +1946,7 @@ def why(
                     detailed=verbose or target is not None,
                     limit=None if (show_all or target is not None) else limit,
                     color=styled,
+                    show_causes=target is None,
                 )
             ),
             has_diff=has_diff,
