@@ -25,7 +25,7 @@ Builds `<installable>` (streaming Nix stderr live), queries `nix store build-tra
 dyndiff diff <A> <B> [--build] [--json] [--all] [--limit N] [--exit-code] [-q|--quiet] [--color auto|always|never]
 ```
 
-Compares two traces by output identity, showing carried-over cache hits, CA early cutoffs, and added/removed outputs. `<A>` and `<B>` can each be a saved trace JSON file or a live Nix installable (e.g. `before.json .#my-pkg` or `.#pkg-a .#pkg-b`).
+Compares two traces by output identity, showing carried-over cache hits, CA early cutoffs (rebuilt with an identical output), and added/removed outputs. `<A>` and `<B>` can each be a saved trace JSON file or a live Nix installable (e.g. `before.json .#my-pkg` or `.#pkg-a .#pkg-b`).
 
 | Option | Description |
 | --- | --- |

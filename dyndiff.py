@@ -980,7 +980,9 @@ def render_why(
             f"{p.name}:", bold=not p.cascaded_only, dim=p.cascaded_only
         )
         if p.early_cutoff:
-            header += " " + paint("[early cutoff]", fg=typer.colors.YELLOW)
+            header += " " + paint(
+                "[early cutoff: rebuilt, identical output]", fg=typer.colors.YELLOW
+            )
         lines.append("  " + header)
         if p.same_drv:
             lines.append(
@@ -1329,9 +1331,10 @@ def render_trace_diff(
         "",
         ", ".join(summary),
     ]
-    sections: list[tuple[str, list[tuple[str, str]], str]] = [
+    sections: list[tuple[str, str, list[tuple[str, str]], str]] = [
         (
             "added",
+            "",
             sorted(
                 (
                     _display_output_name(e.out, e.output_name),
@@ -1343,6 +1346,7 @@ def render_trace_diff(
         ),
         (
             "removed",
+            "",
             sorted(
                 (
                     _display_output_name(e.out, e.output_name),
@@ -1354,6 +1358,7 @@ def render_trace_diff(
         ),
         (
             "early cutoff",
+            "rebuilt, identical output",
             sorted(
                 (
                     _display_output_name(ec.out, ec.output_name),
@@ -1366,11 +1371,14 @@ def render_trace_diff(
             typer.colors.YELLOW,
         ),
     ]
-    for title, rows, fg in sections:
+    for title, note, rows, fg in sections:
         if not rows:
             continue
         lines.append("")
-        lines.append(paint(title + ":", fg=fg, bold=True))
+        heading = paint(title, fg=fg, bold=True)
+        if note:
+            heading += " " + paint(f"({note})", dim=True)
+        lines.append(heading + paint(":", fg=fg, bold=True))
         shown = rows if limit is None else rows[:limit]
         for label, meta in shown:
             lines.append(

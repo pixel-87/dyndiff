@@ -178,6 +178,7 @@ class TraceDiffTests(unittest.TestCase):
             dyndiff.TraceCounts(1, 1), dyndiff.TraceCounts(3, 2), d
         )
         self.assertIn("1 early cutoff", rendered)
+        self.assertIn("early cutoff (rebuilt, identical output):", rendered)
         self.assertIn(
             "ftglyph.o  [ftglyph.o.drv (aaaaaaaa… → bbbbbbbb…) → 11111111…]",
             rendered,
@@ -410,7 +411,10 @@ class WhyTests(unittest.TestCase):
         self.assertTrue(report.pairs[0].early_cutoff)
         rendered = dyndiff.render_why(report, detailed=True)
         self.assertIn("1 early cutoff", rendered)
-        self.assertIn("tvm_ffi_binding.cpp.o: [early cutoff]", rendered)
+        self.assertIn(
+            "tvm_ffi_binding.cpp.o: [early cutoff: rebuilt, identical output]",
+            rendered,
+        )
         self.assertIn("… -DEXT=foo_clean → -DEXT=foo_dirty …", rendered)
         self.assertTrue(dyndiff.why_to_json(report)["pairs"][0]["early_cutoff"])
 
