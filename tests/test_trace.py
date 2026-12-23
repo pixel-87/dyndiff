@@ -178,8 +178,11 @@ class TraceDiffTests(unittest.TestCase):
             dyndiff.TraceCounts(1, 1), dyndiff.TraceCounts(3, 2), d
         )
         self.assertIn("1 early cutoff", rendered)
-        self.assertIn("ftglyph.o.drv (aaaaaaaa… → bbbbbbbb…)^ftglyph.o", rendered)
-        self.assertIn("empty2.drv^dev", rendered)
+        self.assertIn(
+            "ftglyph.o  [ftglyph.o.drv (aaaaaaaa… → bbbbbbbb…) → 11111111…]",
+            rendered,
+        )
+        self.assertIn("empty^dev  [dddddddd…-empty2.drv → 22222222…]", rendered)
 
     def test_render_trace_diff_respects_limit_and_all(self):
         ra, rb, d = self._sample(25)

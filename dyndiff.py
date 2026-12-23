@@ -239,8 +239,9 @@ def _display_output_name(out: str, output_name: str) -> str:
     return name
 
 
-def _with_output_suffix(label: str, output_name: str) -> str:
-    return f"{label}^{output_name}" if output_name and output_name != "out" else label
+def _format_diff_meta(out: str, drv_ref: str) -> str:
+    h, _ = store_parts(out)
+    return f"{drv_ref} → {h}…" if h else drv_ref
 
 
 def diff_traces(a: list[dict[str, str]], b: list[dict[str, str]]) -> TraceDiff:
@@ -1331,31 +1332,37 @@ def render_trace_diff(
     sections: list[tuple[str, list[tuple[str, str]], str]] = [
         (
             "added",
-            [
-                (short(e.out), _with_output_suffix(short(e.drv), e.output_name))
+            sorted(
+                (
+                    _display_output_name(e.out, e.output_name),
+                    _format_diff_meta(e.out, compact_store_paths(e.drv)),
+                )
                 for e in d.added
-            ],
+            ),
             typer.colors.GREEN,
         ),
         (
             "removed",
-            [
-                (short(e.out), _with_output_suffix(short(e.drv), e.output_name))
+            sorted(
+                (
+                    _display_output_name(e.out, e.output_name),
+                    _format_diff_meta(e.out, compact_store_paths(e.drv)),
+                )
                 for e in d.removed
-            ],
+            ),
             typer.colors.RED,
         ),
         (
             "early cutoff",
-            [
+            sorted(
                 (
-                    short(ec.out),
-                    _with_output_suffix(
-                        format_path_change(ec.drv_a, ec.drv_b), ec.output_name
+                    _display_output_name(ec.out, ec.output_name),
+                    _format_diff_meta(
+                        ec.out, format_path_change(ec.drv_a, ec.drv_b)
                     ),
                 )
                 for ec in d.early_cutoff
-            ],
+            ),
             typer.colors.YELLOW,
         ),
     ]
